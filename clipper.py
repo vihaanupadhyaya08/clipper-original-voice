@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Long video -> short 9:16 story clips with catchy subtitles -> YouTube.
+"""Long video (movie/series/podcast) -> short 9:16 story clips with a strong hook,
+rising suspense, a cliffhanger ending and catchy subtitles -> optional YouTube upload.
 
-Works on a phone (Termux) and on Colab. Only the standard library is needed,
-plus ffmpeg and a speech-to-text engine (whisper.cpp on phone, faster-whisper on Colab).
+  python clipper.py movie.mp4 --clips 3 [--from 0:20:00 --to 0:50:00] [--upload]
 
-  python clipper.py movie.mp4 --clips 5            # make clips
-  python clipper.py movie.mp4 --clips 5 --upload   # make clips and upload them
-  python clipper.py --login                        # one-time YouTube sign-in
-  python clipper.py --login --manual               # same, for Codespaces/Colab
-  python clipper.py --upload-dir clips             # upload clips made earlier
+Needs: ffmpeg, `pip install faster-whisper`, env GEMINI_API_KEY.
 """
 import argparse
 import json
@@ -18,31 +14,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 START_PAD, END_PAD = 0.08, 0.20   # seconds of breathing room around speech
 MAX_GAP = 2.5                     # don't join consecutive sentences across a bigger silence
+HOOK_SECONDS = 3.2                # how long the on-screen hook text stays
+FADE_OUT = 0.5                    # fade to black on the cliffhanger
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 UPLOAD_URL = ("https://www.googleapis.com/upload/youtube/v3/videos"
               "?uploadType=resumable&part=snippet,status")
-SCOPE = "https://www.googleapis.com/auth/youtube.upload"
-CONFIG_DIR = Path.home() / ".subtitle-clipper"
 
 
 def log(*a):
     print(*a, flush=True)
 
 
-# ----------------------------------------------------------------- http utils
+# ------------------------------------------------------------------ http utils
 def http_json(url, data=None, headers=None, form=None, timeout=300):
     hdrs = dict(headers or {})
     if form is not None:
@@ -62,15 +57,14 @@ def http_json(url, data=None, headers=None, form=None, timeout=300):
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:400]}")
 
 
-# ------------------------------------------------------------------ audio/ASR
+# ---------------------------------------------------------------- transcription
 def hms(s):
     """'90' / '1:30' / '1:30:00' -> seconds."""
     if s in (None, ""):
         return None
-    parts = [float(x) for x in str(s).split(":")]
     sec = 0.0
-    for p in parts:
-        sec = sec * 60 + p
+    for p in str(s).split(":"):
+        sec = sec * 60 + float(p)
     return sec
 
 
@@ -80,7 +74,7 @@ def probe_duration(src):
     try:
         return float(out.stdout.strip())
     except ValueError:
-        sys.exit("Could not read the video (is ffmpeg/ffprobe installed?)")
+        sys.exit("Could not read the video (is ffmpeg installed?)")
 
 
 def extract_wav(src, wav, start, length):
@@ -89,59 +83,21 @@ def extract_wav(src, wav, start, length):
         cmd += ["-ss", f"{start:.3f}"]
     if length:
         cmd += ["-t", f"{length:.3f}"]
-    cmd += ["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav)]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd + ["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav)],
+                   check=True)
 
 
-def find_whisper_cpp():
-    for c in (shutil.which("whisper-cli"), shutil.which("whisper-cpp"),
-              str(Path.home() / "whisper.cpp/build/bin/whisper-cli")):
-        if c and Path(c).exists():
-            return c
-    return None
-
-
-def run_whisper_cpp(binary, wav, model_size, language, offset):
-    model = os.environ.get("WHISPER_CPP_MODEL") or str(
-        Path.home() / f"whisper.cpp/models/ggml-{model_size}.bin")
-    if not Path(model).exists():
-        sys.exit(f"Whisper model not found: {model}\nRun setup_termux.sh or set WHISPER_CPP_MODEL.")
-    with tempfile.TemporaryDirectory() as tmp:
-        prefix = str(Path(tmp) / "out")
-        cmd = [binary, "-m", model, "-f", str(wav), "-oj", "-of", prefix,
-               "-ml", "1", "-sow", "-l", language or "auto",
-               "-t", str(min(os.cpu_count() or 4, 4))]
-        log("Transcribing with whisper.cpp (slow on a phone: use short ranges)...")
-        subprocess.run(cmd, check=True)
-        data = json.loads(Path(prefix + ".json").read_text(encoding="utf-8", errors="replace"))
-    words = []
-    for it in data.get("transcription", []):
-        txt = it.get("text", "")
-        t = txt.strip()
-        if not t or (t[0] in "[(" and t[-1] in "])"):      # [BLANK_AUDIO], (music)
-            continue
-        s = it["offsets"]["from"] / 1000 + offset
-        e = it["offsets"]["to"] / 1000 + offset
-        if not re.search(r"\w", t):                        # lone punctuation
-            if words:
-                words[-1][0] += t
-                words[-1][2] = e
-        elif txt[:1].isspace() or not words:
-            words.append([t, s, e])
-        else:                                              # sub-word piece
-            words[-1][0] += t
-            words[-1][2] = e
-    return [[w, round(s, 3), round(e, 3)] for w, s, e in words]
-
-
-def run_faster_whisper(wav, model_size, language, offset):
-    from faster_whisper import WhisperModel
+def run_whisper(wav, model_size, language, offset):
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        sys.exit("pip install faster-whisper")
     try:
         import ctranslate2
         device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
     except Exception:
         device = "cpu"
-    log(f"Transcribing with faster-whisper on {device}...")
+    log(f"Transcribing on {device} (model={model_size}). Slow on CPU: use --from/--to ...")
     model = WhisperModel(model_size, device=device,
                          compute_type="float16" if device == "cuda" else "int8")
     segs, _ = model.transcribe(str(wav), language=language, word_timestamps=True,
@@ -157,33 +113,19 @@ def run_faster_whisper(wav, model_size, language, offset):
     return words
 
 
-def get_transcript(src, engine, model_size, language, t_from, t_to):
+def get_transcript(src, model_size, language, t_from, t_to):
     duration = probe_duration(src)
     start = t_from or 0.0
     end = min(t_to or duration, duration)
-    use_fw = False
-    if engine in ("auto", "faster-whisper"):
-        try:
-            import faster_whisper  # noqa: F401
-            use_fw = True
-        except ImportError:
-            if engine == "faster-whisper":
-                sys.exit("pip install faster-whisper")
-    cpp = None if use_fw else find_whisper_cpp()
-    if not use_fw and not cpp:
-        sys.exit("No speech-to-text engine found.\n"
-                 "Phone: bash setup_termux.sh   |   Colab/PC: pip install faster-whisper")
-    model_size = model_size or ("small" if use_fw else "base")
-    tag = re.sub(r"[^a-z0-9.]+", "-", f"{'fw' if use_fw else 'cpp'}-{model_size}-{start:.0f}-{end:.0f}")
+    tag = re.sub(r"[^a-z0-9.]+", "-", f"{model_size}-{start:.0f}-{end:.0f}")
     cache = src.with_name(f"{src.name}.{tag}.transcript.json")
     if cache.exists():
-        log(f"Using cached transcript: {cache.name} (delete it to redo)")
+        log(f"Using cached transcript: {cache.name}")
         return json.loads(cache.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "audio.wav"
         extract_wav(src, wav, start, end - start if (t_from or t_to) else None)
-        words = (run_faster_whisper(wav, model_size, language, start) if use_fw
-                 else run_whisper_cpp(cpp, wav, model_size, language, start))
+        words = run_whisper(wav, model_size, language, start)
     data = {"duration": duration, "words": words}
     try:
         cache.write_text(json.dumps(data), encoding="utf-8")
@@ -206,50 +148,34 @@ def make_units(words, max_words=16, gap=0.7):
     return units
 
 
-# --------------------------------------------------------------------- Gemini
+# ----------------------------------------------------------------------- Gemini
 def fmt_time(s):
     m, sec = divmod(int(s), 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02}:{sec:02}"
 
 
-def build_prompt(units, n, lo, hi):
-    lines = "\n".join(
-        f"[{u['id']}] ({fmt_time(u['start'])}, {u['end'] - u['start']:.1f}s) {u['text']}"
-        for u in units)
-    return f"""You are an editor making viral short-form clips (YouTube Shorts) from the transcript of a movie, series or video.
-
-Each line is one spoken sentence: [id] (timestamp, duration) text.
-
-Pick {n} different clips. For each clip choose a list of sentence ids:
-- The FIRST id must be the most gripping line (shock, conflict, a question, a joke, an emotional moment) so viewers stop scrolling. It may come from later in the story; it plays first.
-- Then add the sentences that give just enough context, in story order, so the clip makes sense on its own.
-- End on a payoff, punchline or cliffhanger.
-- Total length per clip: {lo}-{hi} seconds (add up the durations).
-- Use 2-6 groups of consecutive ids. Never invent ids. Clips must not reuse the same sentences.
-- Prefer strong dialogue. Avoid credits, filler and small talk.
-
-Return ONLY a JSON array, no commentary:
-[{{"title": "...", "description": "...", "hashtags": ["..."], "ids": [12, 13, 14, 80, 81]}}]
-"title" is a catchy title under 70 characters, "description" is one or two sentences. Write both in the language of the dialogue.
-
-TRANSCRIPT:
-{lines}"""
+def transcript_text(units):
+    return "\n".join(f"[{u['id']}] ({fmt_time(u['start'])}, {u['end'] - u['start']:.1f}s) {u['text']}"
+                     for u in units)
 
 
 def parse_json(text):
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-    a, b = text.find("["), text.rfind("]")
-    return json.loads(text[a:b + 1])
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
+    return json.loads(text[min(starts):max(text.rfind("]"), text.rfind("}")) + 1])
 
 
-def ask_gemini(prompt, model_name):
+def ask_gemini(prompt, model_name, fatal=True):
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not key:
-        sys.exit("Set GEMINI_API_KEY (free key: aistudio.google.com/apikey)\n"
-                 "  export GEMINI_API_KEY=your_key")
+        sys.exit("Set GEMINI_API_KEY (free key: aistudio.google.com/apikey)")
     body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.5}}
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6}}
     err = None
     for attempt in range(3):
         try:
@@ -260,11 +186,110 @@ def ask_gemini(prompt, model_name):
         except Exception as e:
             err = e
             log(f"Gemini attempt {attempt + 1} failed: {e}")
-            time.sleep(10 if "429" in str(e) else 3)
-    sys.exit(f"Gemini failed: {err}")
+            time.sleep(20 if "429" in str(e) else 3)
+    if fatal:
+        sys.exit(f"Gemini failed: {err}")
+    return None
 
 
-# ------------------------------------------------------------------- planning
+def analyse_story(units, model):
+    """Pass 1: understand the whole story so scenes can be connected sensibly."""
+    prompt = f"""You are a story analyst. Below is the transcript of a movie, series or video, one spoken sentence per line: [id] (time, duration) text.
+
+List the key story beats in order (about 15-30 for a feature film). For each beat give:
+{{"first_id": int, "last_id": int, "summary": "what happens, naming who is involved", "tension": 1-10, "kind": "setup|conflict|threat|twist|reveal|emotional|funny|cliffhanger"}}
+Also give "premise": one sentence describing the whole story.
+
+Return ONLY JSON: {{"premise": "...", "beats": [...]}}
+
+TRANSCRIPT:
+{transcript_text(units)}"""
+    res = ask_gemini(prompt, model, fatal=False)
+    if isinstance(res, dict) and res.get("beats"):
+        beats = "\n".join(
+            f"- ids {b.get('first_id')}-{b.get('last_id')} [{b.get('kind')}, tension {b.get('tension')}]: {b.get('summary')}"
+            for b in res["beats"] if isinstance(b, dict))
+        return f"Premise: {res.get('premise', '')}\n{beats}"
+    return "(no story outline available)"
+
+
+def compose_clips(units, outline, n, lo, hi, model):
+    """Pass 2: build mini-stories: hook -> context -> escalation -> cliffhanger."""
+    prompt = f"""You are a top short-form editor (YouTube Shorts / TikTok) making a gripping trailer-style clip from a movie, series or video.
+
+STORY OUTLINE (so you understand the whole story):
+{outline}
+
+Build {n} different clips. Each clip is an ordered list of sentence ids, played in the order you give, and MUST follow this structure:
+1. HOOK (first 1-2 sentences, under 5 seconds): the most gripping line in the story: a shock, threat, accusation, secret, impossible question or twist. It may come from late in the film. Never start with greetings or small talk.
+2. CONTEXT (1-3 sentences): just enough from EARLIER scenes so a stranger understands who is involved and what is at stake. You may combine up to 3 different scenes. Make sure the clip explains who "he/she/they" are.
+3. ESCALATION (1-3 sentences): rising stakes, conflict, lies being exposed, time running out.
+4. CLIFFHANGER (last 1-2 sentences): END on an unresolved moment: an unanswered question, a threat hanging, a door about to open, a decision not yet revealed. NEVER include the answer or resolution. Stop right before the payoff so viewers must watch the full film.
+
+Rules:
+- Total length per clip: {lo}-{hi} seconds (add up the durations).
+- Use only ids from the transcript. Never invent ids. Different clips must use different sentences.
+- Prefer scenes with strong dialogue and emotion. Skip credits, filler, exposition dumps.
+- Each clip must make sense on its own, with a clear beginning, middle and a hanging end.
+
+Return ONLY a JSON array:
+[{{"title": "catchy title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS teaser shown on screen, creates curiosity", "description": "one or two sentences that tease without spoiling", "hashtags": ["..."], "ids": [80, 81, 12, 13, 14, 45, 46, 47], "cliffhanger": "the unanswered question the clip ends on"}}]
+Write title, hook_text and description in the language of the dialogue.
+
+TRANSCRIPT:
+{transcript_text(units)}"""
+    res = ask_gemini(prompt, model)
+    return res if isinstance(res, list) else []
+
+
+def valid_ids(raw, units):
+    ids = []
+    for i in raw or []:
+        try:
+            i = int(i)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < len(units) and i not in ids:
+            ids.append(i)
+    return ids
+
+
+def review_clips(units, picks, model):
+    """Pass 3: a critic scores each clip and trims or reorders it (never adds)."""
+    blocks = []
+    for k, p in enumerate(picks):
+        p["ids"] = valid_ids(p.get("ids"), units)
+        body = "\n".join(f"[{i}] {units[i]['text']}" for i in p["ids"])
+        blocks.append(f"CLIP {k} - {p.get('title', '')}\n{body}")
+    prompt = f"""Review these clips as a ruthless short-form editor. Each clip lists sentences in play order.
+
+For each clip judge:
+- hook: does the very first line grab attention in 2 seconds?
+- sense: could a stranger who has not seen the film follow it?
+- cliffhanger: does the LAST sentence leave a question, threat or reveal hanging, with no resolution?
+
+You may fix a clip ONLY by reordering or dropping sentences already in it (for example drop the last sentences if they resolve the suspense, move the strongest line to the start, drop confusing sentences). Never add new ids.
+
+Return ONLY a JSON array with one item per clip:
+[{{"index": 0, "score": 1-10, "ids": [ordered ids to keep]}}]
+
+{chr(10).join(blocks)}"""
+    res = ask_gemini(prompt, model, fatal=False)
+    if not isinstance(res, list):
+        return picks
+    for r in res:
+        try:
+            p = picks[int(r["index"])]
+            p["score"] = float(r.get("score", 5))
+            new = valid_ids(r.get("ids"), units)
+            if new and set(new) <= set(p["ids"]):
+                p["ids"] = new
+        except (KeyError, ValueError, IndexError, TypeError):
+            continue
+    return picks
+
+
+# ---------------------------------------------------------------------- planning
 def make_runs(ids, units, duration):
     """Merge consecutive sentence ids into continuous cuts."""
     runs = []
@@ -282,36 +307,31 @@ def make_runs(ids, units, duration):
 
 def plan_clips(units, picks, n, lo, hi, duration):
     plans, used = [], set()
-    for p in picks:
-        ids = []
-        for i in p.get("ids", []):
-            try:
-                i = int(i)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= i < len(units) and i not in ids:
-                ids.append(i)
+    for p in sorted(picks, key=lambda p: -float(p.get("score", 5))):
+        ids = valid_ids(p.get("ids"), units)
         if not ids:
             continue
         runs = make_runs(ids, units, duration)
         total = sum(r["end"] - r["start"] for r in runs)
         title = str(p.get("title", "clip"))[:80]
-        if not (lo * 0.8 <= total <= hi * 1.2):
+        if not (lo * 0.6 <= total <= hi * 1.2):
             log(f"Skipping '{title}': {total:.0f}s is outside {lo}-{hi}s")
             continue
         if len(set(ids) & used) > 0.3 * len(ids):
-            log(f"Skipping '{title}': overlaps an earlier clip")
+            log(f"Skipping '{title}': overlaps a better clip")
             continue
         used |= set(ids)
         tags = [str(t).lstrip("#") for t in (p.get("hashtags") or []) if str(t).strip()]
-        plans.append({"title": title, "description": str(p.get("description", "")),
-                      "hashtags": tags, "runs": runs, "duration": total})
+        plans.append({"title": title, "hook_text": str(p.get("hook_text") or title),
+                      "description": str(p.get("description", "")), "hashtags": tags,
+                      "cliffhanger": str(p.get("cliffhanger", "")),
+                      "score": p.get("score"), "runs": runs, "duration": total})
         if len(plans) == n:
             break
     return plans
 
 
-# ------------------------------------------------------------------ subtitles
+# --------------------------------------------------------------------- subtitles
 def ass_time(t):
     cs = int(round(max(0.0, t) * 100))
     h, cs = divmod(cs, 360000)
@@ -324,7 +344,8 @@ def clean(raw):
     return re.sub(r"[{}\\]", "", raw).strip(".,;:\"“”()[]…—-").upper()
 
 
-def build_ass(units, runs, W, H, fs, outline, margin_v):
+def build_ass(units, runs, hook_text, size):
+    W, H, fs, outline, margin_v, hook_mv, wrap = size
     dw, off = [], 0.0                          # words on the final video's timeline
     for r in runs:
         first, prev = True, ""
@@ -338,6 +359,7 @@ def build_ass(units, runs, W, H, fs, outline, margin_v):
                            "txt": txt, "brk": brk})
                 first, prev = False, raw
         off += r["end"] - r["start"]
+    total = off
 
     groups, cur = [], []                       # 3 words max on screen
     for w in dw:
@@ -348,6 +370,7 @@ def build_ass(units, runs, W, H, fs, outline, margin_v):
     if cur:
         groups.append(cur)
 
+    common = "&H80000000,-1,0,0,0,100,100,0,0,1"
     head = (
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {W}\nPlayResY: {H}\nWrapStyle: 2\n\n"
@@ -355,12 +378,17 @@ def build_ass(units, runs, W, H, fs, outline, margin_v):
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
         "MarginV, Encoding\n"
-        f"Style: Default,Arial,{fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,{outline},2,2,40,40,{margin_v},1\n\n"
+        f"Style: Default,Arial,{fs},&H00FFFFFF,&H00FFFFFF,&H00000000,{common},{outline},2,2,40,40,{margin_v},1\n"
+        f"Style: Hook,Arial,{fs},&H0000D7FF,&H0000D7FF,&H00000000,{common},{outline},2,8,40,40,{hook_mv},1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n")
     pop = "{\\fscx115\\fscy115\\t(0,90,\\fscx100\\fscy100)}"
     lines = []
+    hook = re.sub(r"[{}\\]", "", hook_text).strip().upper()
+    if hook:
+        wrapped = "\\N".join(textwrap.wrap(hook, wrap))
+        lines.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(HOOK_SECONDS, total))},Hook,,0,0,0,,"
+                     "{\\fad(120,250)}" + wrapped)
     for gi, g in enumerate(groups):
         nxt = groups[gi + 1][0]["t0"] if gi + 1 < len(groups) else 1e9
         for wi, w in enumerate(g):
@@ -373,24 +401,22 @@ def build_ass(units, runs, W, H, fs, outline, margin_v):
     return head + "\n".join(lines) + "\n"
 
 
-# --------------------------------------------------------------------- render
-def render(src, plan, units, out_path, vertical, lowres):
-    if vertical and lowres:
-        W, H, fs, outline, mv = 720, 1280, 56, 5, 340
-    elif vertical:
-        W, H, fs, outline, mv = 1080, 1920, 84, 7, 520
+# ------------------------------------------------------------------------ render
+def render(src, plan, units, out_path, vertical):
+    if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap
+        size = (1080, 1920, 84, 7, 520, 260, 16)
+        fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
     else:
-        W, H, fs, outline, mv = 1280, 720, 52, 4, 60
-    if vertical:
-        fit = f"crop='min(iw,ih*9/16)':ih,scale={W}:{H},setsar=1"
-    else:
-        fit = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-               f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        size = (1280, 720, 52, 4, 60, 50, 30)
+        fit = ("scale=1280:720:force_original_aspect_ratio=decrease,"
+               "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1")
     runs = plan["runs"]
+    total = sum(r["end"] - r["start"] for r in runs)
+    fade_at = max(total - FADE_OUT, 0)
     src, out_path = Path(src).resolve(), Path(out_path).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "subs.ass").write_text(
-            build_ass(units, runs, W, H, fs, outline, mv), encoding="utf-8")
+            build_ass(units, runs, plan["hook_text"], size), encoding="utf-8")
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         for r in runs:
             cmd += ["-ss", f"{r['start']:.3f}", "-t", f"{r['end'] - r['start']:.3f}",
@@ -400,8 +426,11 @@ def render(src, plan, units, out_path, vertical, lowres):
                  for k in range(len(runs))]
         cat = ("".join(f"[v{k}][a{k}]" for k in range(len(runs)))
                + f"concat=n={len(runs)}:v=1:a=1[cv][ca]")
-        graph = ";".join(parts + [cat, f"[cv]{fit},ass=subs.ass[v]"])
-        cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[ca]",
+        graph = ";".join(parts + [
+            cat,
+            f"[cv]{fit},ass=subs.ass,fade=t=out:st={fade_at:.2f}:d={FADE_OUT}[v]",
+            f"[ca]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"])
+        cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart", str(out_path)]
@@ -412,78 +441,15 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "clip"
 
 
-# -------------------------------------------------------------------- YouTube
-def find_client_secret():
-    for d in (Path.cwd(), Path(__file__).resolve().parent, CONFIG_DIR):
-        p = d / "client_secret.json"
-        if p.exists():
-            c = json.loads(p.read_text())
-            c = c.get("installed") or c.get("web") or c
-            return c["client_id"], c["client_secret"]
-    sys.exit("client_secret.json not found. See README: 'Set up YouTube upload'.")
-
-
-def login(manual=False):
-    cid, secret = find_client_secret()
-    done = {}
-    srv = None
-    if manual:      # for Codespaces/Colab, where the browser can't reach this machine
-        redirect = "http://127.0.0.1:8080"
-    else:
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                if "code" in q or "error" in q:
-                    done["code"] = q.get("code", [None])[0]
-                    done["error"] = q.get("error", [None])[0]
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"<h2>Signed in. Go back to the terminal.</h2>")
-
-            def log_message(self, *a):
-                pass
-
-        srv = HTTPServer(("127.0.0.1", 0), Handler)
-        redirect = f"http://127.0.0.1:{srv.server_port}"
-    url = AUTH_URL + "?" + urllib.parse.urlencode({
-        "client_id": cid, "redirect_uri": redirect, "response_type": "code",
-        "scope": SCOPE, "access_type": "offline", "prompt": "consent"})
-    log("\nOpen this link in your browser and allow access:\n\n" + url + "\n")
-    if manual:
-        log("The next page will say it can't connect. That's expected.\n"
-            "Copy the FULL address from the browser's address bar and paste it here.")
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(input("Address: ").strip()).query)
-        done["code"], done["error"] = q.get("code", [None])[0], q.get("error", [None])[0]
-        done.setdefault("x", 1)
-    else:
-        if shutil.which("termux-open-url"):
-            subprocess.run(["termux-open-url", url])
-        while not done:
-            srv.handle_request()
-    if done.get("error") or not done.get("code"):
-        sys.exit(f"Sign-in failed: {done.get('error') or 'no code found in that address'}")
-    r = http_json(TOKEN_URL, form={"code": done["code"], "client_id": cid,
-                                   "client_secret": secret, "redirect_uri": redirect,
-                                   "grant_type": "authorization_code"})
-    if "refresh_token" not in r:
-        sys.exit("No refresh token returned. Remove the app at "
-                 "myaccount.google.com/permissions and run --login again.")
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    (CONFIG_DIR / "token.json").write_text(json.dumps(
-        {"refresh_token": r["refresh_token"], "client_id": cid, "client_secret": secret}))
-    log("Saved. You can now use --upload.")
-
-
+# ----------------------------------------------------------------------- YouTube
 def access_token():
-    p = CONFIG_DIR / "token.json"
-    if not p.exists():
-        sys.exit("Not signed in to YouTube. Run: python clipper.py --login")
-    t = json.loads(p.read_text())
-    r = http_json(TOKEN_URL, form={"client_id": t["client_id"],
-                                   "client_secret": t["client_secret"],
-                                   "refresh_token": t["refresh_token"],
-                                   "grant_type": "refresh_token"})
+    try:
+        r = http_json(TOKEN_URL, form={"client_id": os.environ["YT_CLIENT_ID"],
+                                       "client_secret": os.environ["YT_CLIENT_SECRET"],
+                                       "refresh_token": os.environ["YT_REFRESH_TOKEN"],
+                                       "grant_type": "refresh_token"})
+    except KeyError as e:
+        sys.exit(f"Missing {e}. Set YT_CLIENT_ID, YT_CLIENT_SECRET and YT_REFRESH_TOKEN.")
     return r["access_token"]
 
 
@@ -533,71 +499,71 @@ def upload_all(out_dir, privacy, interval_hours):
             log(f"  upload failed: {e}")
         (out_dir / "clips.json").write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    log("Note: YouTube may keep uploads from new API projects private. "
+    log("Note: YouTube keeps uploads from new API projects private. "
         "Set them to public in YouTube Studio if needed.")
 
 
-# ----------------------------------------------------------------------- main
+# --------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", nargs="?")
-    ap.add_argument("--clips", type=int, default=5, help="how many clips to make")
+    ap.add_argument("--clips", type=int, default=3, help="how many clips to make")
     ap.add_argument("--out-dir", default="clips")
-    ap.add_argument("--engine", default="auto", choices=["auto", "faster-whisper", "whispercpp"])
-    ap.add_argument("--model", default=None, help="tiny/base/small/medium (default: base on phone, small on Colab)")
+    ap.add_argument("--model", default="base", help="whisper: tiny/base/small/medium")
     ap.add_argument("--language", default=None, help="e.g. en (default: auto)")
-    ap.add_argument("--from", dest="t_from", default=None, help="only use the video from here, e.g. 0:20:00")
-    ap.add_argument("--to", dest="t_to", default=None, help="...until here, e.g. 0:50:00")
+    ap.add_argument("--from", dest="t_from", default=None, help="start, e.g. 0:20:00")
+    ap.add_argument("--to", dest="t_to", default=None, help="end, e.g. 0:50:00")
     ap.add_argument("--gemini-model", default="gemini-2.5-flash")
-    ap.add_argument("--min-sec", type=int, default=25)
-    ap.add_argument("--max-sec", type=int, default=70)
+    ap.add_argument("--min-sec", type=int, default=30)
+    ap.add_argument("--max-sec", type=int, default=75)
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
-    ap.add_argument("--lowres", action="store_true", help="720x1280 output (faster on a phone)")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
     ap.add_argument("--upload-dir", help="upload clips made earlier from this folder")
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--interval-hours", type=float, default=0,
                     help="schedule uploads this many hours apart (0 = upload now)")
-    ap.add_argument("--login", action="store_true", help="one-time YouTube sign-in")
-    ap.add_argument("--manual", action="store_true", help="with --login: paste the redirect address (Codespaces/Colab)")
     a = ap.parse_args()
 
-    if a.login:
-        return login(a.manual)
     if a.upload_dir:
         return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours)
     if not a.video:
-        ap.error("give a video file (or use --login / --upload-dir)")
-    if shutil.which("termux-wake-lock"):          # keep the phone awake while working
-        subprocess.run(["termux-wake-lock"])
-
+        ap.error("give a video file (or use --upload-dir)")
     src = Path(a.video).resolve()
     if not src.exists():
         sys.exit(f"File not found: {src}")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    data = get_transcript(src, a.engine, a.model, a.language, hms(a.t_from), hms(a.t_to))
+    data = get_transcript(src, a.model, a.language, hms(a.t_from), hms(a.t_to))
     units = make_units(data["words"])
     if not units:
         sys.exit("No speech found in this video.")
-    log(f"{len(units)} sentences. Asking Gemini to pick the best clips...")
+    log(f"{len(units)} sentences.")
 
-    picks = ask_gemini(build_prompt(units, a.clips + 3, a.min_sec, a.max_sec), a.gemini_model)
+    log("1/3 Reading the whole story...")
+    outline = analyse_story(units, a.gemini_model)
+    log("2/3 Building hook -> suspense -> cliffhanger clips...")
+    picks = compose_clips(units, outline, a.clips + 2, a.min_sec, a.max_sec, a.gemini_model)
+    if not picks:
+        sys.exit("Gemini returned no clips. Try again.")
+    log("3/3 Reviewing and tightening them...")
+    picks = review_clips(units, picks, a.gemini_model)
+
     plans = plan_clips(units, picks, a.clips, a.min_sec, a.max_sec, data["duration"])
     if not plans:
-        sys.exit("Gemini returned no usable clips. Try again or change --min-sec/--max-sec.")
+        sys.exit("No usable clips. Try again or change --min-sec/--max-sec.")
     if len(plans) < a.clips:
         log(f"Only {len(plans)} usable clips (asked for {a.clips}).")
 
     manifest = []
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
-        log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s)")
-        render(src, plan, units, out, not a.landscape, a.lowres)
-        manifest.append({"file": out.name, "title": plan["title"],
+        log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
+        render(src, plan, units, out, not a.landscape)
+        manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
+                         "cliffhanger": plan["cliffhanger"],
                          "duration": round(plan["duration"], 1)})
     (out_dir / "clips.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
