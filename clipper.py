@@ -402,7 +402,7 @@ def build_ass(units, runs, hook_text, size):
 
 
 # ------------------------------------------------------------------------ render
-def render(src, plan, units, out_path, vertical):
+def render(src, plan, units, out_path, vertical, music=None, music_vol=0.18):
     if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap
         size = (1080, 1920, 84, 7, 520, 260, 16)
         fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
@@ -421,15 +421,25 @@ def render(src, plan, units, out_path, vertical):
         for r in runs:
             cmd += ["-ss", f"{r['start']:.3f}", "-t", f"{r['end'] - r['start']:.3f}",
                     "-i", str(src)]
+        if music:                      # looped background track, last input
+            cmd += ["-stream_loop", "-1", "-i", str(Path(music).resolve())]
         parts = [f"[{k}:v:0]setpts=PTS-STARTPTS[v{k}];"
                  f"[{k}:a:0]aresample=48000,asetpts=PTS-STARTPTS[a{k}]"
                  for k in range(len(runs))]
         cat = ("".join(f"[v{k}][a{k}]" for k in range(len(runs)))
                + f"concat=n={len(runs)}:v=1:a=1[cv][ca]")
-        graph = ";".join(parts + [
-            cat,
-            f"[cv]{fit},ass=subs.ass,fade=t=out:st={fade_at:.2f}:d={FADE_OUT}[v]",
-            f"[ca]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"])
+        video = f"[cv]{fit},ass=subs.ass,fade=t=out:st={fade_at:.2f}:d={FADE_OUT}[v]"
+        if music:                      # music ducks (gets quieter) while people speak
+            k = len(runs)
+            audio = [f"[ca]asplit=2[dlg][sc]",
+                     f"[{k}:a:0]aresample=48000,atrim=duration={total:.2f},"
+                     f"volume={music_vol},asetpts=PTS-STARTPTS[mus]",
+                     "[mus][sc]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=400[duck]",
+                     "[dlg][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix]",
+                     f"[mix]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
+        else:
+            audio = [f"[ca]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
+        graph = ";".join(parts + [cat, video] + audio)
         cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
@@ -518,6 +528,8 @@ def main():
     ap.add_argument("--min-sec", type=int, default=30)
     ap.add_argument("--max-sec", type=int, default=75)
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
+    ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
+    ap.add_argument("--music-volume", type=float, default=0.18, help="music loudness, 0.05 quiet - 0.4 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
     ap.add_argument("--upload-dir", help="upload clips made earlier from this folder")
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
@@ -532,6 +544,8 @@ def main():
     src = Path(a.video).resolve()
     if not src.exists():
         sys.exit(f"File not found: {src}")
+    if a.music and not Path(a.music).exists():
+        sys.exit(f"Music file not found: {a.music}")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -560,7 +574,7 @@ def main():
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
         log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
-        render(src, plan, units, out, not a.landscape)
+        render(src, plan, units, out, not a.landscape, a.music, a.music_volume)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
                          "cliffhanger": plan["cliffhanger"],
