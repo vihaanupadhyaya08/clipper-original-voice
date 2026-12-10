@@ -72,16 +72,7 @@ jobs:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-        run: |
-          mkdir -p ~/.subtitle-clipper
-          python - <<'PY'
-          import json, os
-          p = os.path.expanduser("~/.subtitle-clipper/token.json")
-          json.dump({"client_id": os.environ["YT_CLIENT_ID"],
-                     "client_secret": os.environ["YT_CLIENT_SECRET"],
-                     "refresh_token": os.environ["YT_REFRESH_TOKEN"]}, open(p, "w"))
-          PY
-          python clipper.py --upload-dir clips --privacy private
+        run: python clipper.py --upload-dir clips --privacy private
 
       - name: Save clips
         uses: actions/upload-artifact@v4
