@@ -53,7 +53,9 @@ jobs:
           URL: ${{ inputs.video_url }}
         run: |
           if echo "$URL" | grep -q "drive.google.com"; then
-            gdown --fuzzy "$URL" -O movie.mp4
+            ID=$(echo "$URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+            [ -n "$ID" ] || { echo "Could not find the file ID in the Drive link"; exit 1; }
+            gdown "$ID" -O movie.mp4
           else
             curl -L --fail -o movie.mp4 "$URL"
           fi
@@ -65,7 +67,9 @@ jobs:
           MUSIC_URL: ${{ inputs.music_url }}
         run: |
           if echo "$MUSIC_URL" | grep -q "drive.google.com"; then
-            gdown --fuzzy "$MUSIC_URL" -O music.mp3
+            ID=$(echo "$MUSIC_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+            [ -n "$ID" ] || { echo "Could not find the file ID in the Drive link"; exit 1; }
+            gdown "$ID" -O music.mp3
           else
             curl -L --fail -o music.mp3 "$MUSIC_URL"
           fi
