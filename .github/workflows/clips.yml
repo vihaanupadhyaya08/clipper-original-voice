@@ -23,6 +23,22 @@ on:
       gemini_model:
         description: "Gemini model (falls back automatically if it is retired)"
         default: "gemini-3.5-flash"
+      style:
+        description: "story = full story from start to end. cliffhanger = hook + suspense, ends unresolved"
+        type: choice
+        options:
+          - story
+          - cliffhanger
+        default: story
+      min_seconds:
+        description: "Shortest clip in seconds (blank = 60 for story, 30 for cliffhanger)"
+        default: ""
+      max_seconds:
+        description: "Longest clip in seconds (blank = 120 for story, 75 for cliffhanger)"
+        default: ""
+      max_span_minutes:
+        description: "Only join scenes within this many minutes of each other (0 = any distance)"
+        default: "0"
       use_music:
         description: "Use the music file saved in the repo (an .mp3/.m4a/.wav in the main folder)"
         type: boolean
@@ -99,11 +115,17 @@ jobs:
           TTO: ${{ inputs.time_to }}
           MVOL: ${{ inputs.music_volume }}
           USE_MUSIC: ${{ inputs.use_music }}
+          SPAN: ${{ inputs.max_span_minutes }}
+          STYLE: ${{ inputs.style }}
+          MINS: ${{ inputs.min_seconds }}
+          MAXS: ${{ inputs.max_seconds }}
           GMODEL: ${{ inputs.gemini_model }}
         run: |
-          args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL")
+          args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL" --max-span-min "$SPAN" --style "$STYLE")
           [ -n "$TFROM" ] && args+=(--from "$TFROM")
           [ -n "$TTO" ] && args+=(--to "$TTO")
+          [ -n "$MINS" ] && args+=(--min-sec "$MINS")
+          [ -n "$MAXS" ] && args+=(--max-sec "$MAXS")
           MUSIC=""
           if [ "$USE_MUSIC" = "true" ]; then
             if [ -f music_link.mp3 ]; then
