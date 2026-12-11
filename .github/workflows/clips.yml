@@ -20,6 +20,9 @@ on:
       time_to:
         description: "...until here, e.g. 0:50:00 (optional)"
         default: ""
+      gemini_model:
+        description: "Gemini model (falls back automatically if it is retired)"
+        default: "gemini-3.5-flash"
       music_url:
         description: "Background music: Drive or direct link to an mp3 (optional)"
         default: ""
@@ -91,8 +94,9 @@ jobs:
           TFROM: ${{ inputs.time_from }}
           TTO: ${{ inputs.time_to }}
           MVOL: ${{ inputs.music_volume }}
+          GMODEL: ${{ inputs.gemini_model }}
         run: |
-          args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips)
+          args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL")
           [ -n "$TFROM" ] && args+=(--from "$TFROM")
           [ -n "$TTO" ] && args+=(--to "$TTO")
           [ -f music.mp3 ] && args+=(--music music.mp3 --music-volume "$MVOL")
