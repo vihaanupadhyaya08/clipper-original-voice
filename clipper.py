@@ -583,7 +583,20 @@ def build_ass(units, runs, hook_text, size):
 
 
 # ------------------------------------------------------------------------ render
-def render(src, plan, units, out_path, vertical, music=None, music_vol=0.18, crop=False):
+def music_filters(k, total, music_vol, fade_at):
+    """Mix a looped music input (ffmpeg input number k) under the dialogue [ca] -> [a].
+    Dialogue and music are both levelled first, so the result does not depend on how loud the
+    music file is. The music dips a few dB while people speak and swells in the pauses."""
+    norm = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
+    return [f"[ca]{norm},asplit=2[dlg][sc]",
+            f"[{k}:a:0]aresample=48000,atrim=duration={total:.2f},{norm},"
+            f"volume={music_vol},asetpts=PTS-STARTPTS[mus]",
+            "[mus][sc]sidechaincompress=threshold=0.06:ratio=2:attack=20:release=500[duck]",
+            "[dlg][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix]",
+            f"[mix]alimiter=limit=0.95,afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
+
+
+def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop=False):
     if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap
         size = (1080, 1920, 84, 7, 520, 260, 16)
         if crop:                       # fill the screen, cutting off the sides
@@ -617,14 +630,8 @@ def render(src, plan, units, out_path, vertical, music=None, music_vol=0.18, cro
         cat = ("".join(f"[v{k}][a{k}]" for k in range(len(runs)))
                + f"concat=n={len(runs)}:v=1:a=1[cv][ca]")
         video = f"[cv]{fit},ass=subs.ass,fade=t=out:st={fade_at:.2f}:d={FADE_OUT}[v]"
-        if music:                      # music ducks (gets quieter) while people speak
-            k = len(runs)
-            audio = [f"[ca]asplit=2[dlg][sc]",
-                     f"[{k}:a:0]aresample=48000,atrim=duration={total:.2f},"
-                     f"volume={music_vol},asetpts=PTS-STARTPTS[mus]",
-                     "[mus][sc]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=400[duck]",
-                     "[dlg][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix]",
-                     f"[mix]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
+        if music:
+            audio = music_filters(len(runs), total, music_vol, fade_at)
         else:
             audio = [f"[ca]afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
         graph = ";".join(parts + [cat, video] + audio)
@@ -724,7 +731,7 @@ def main():
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
     ap.add_argument("--crop", action="store_true", help="fill 9:16 by cropping the sides instead of blur-fit")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
-    ap.add_argument("--music-volume", type=float, default=0.18, help="music loudness, 0.05 quiet - 0.4 loud")
+    ap.add_argument("--music-volume", type=float, default=0.4, help="music loudness relative to speech: 0.2 faint, 0.4 clear, 0.8 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
     ap.add_argument("--upload-dir", help="upload clips made earlier from this folder")
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
@@ -745,6 +752,7 @@ def main():
         sys.exit(f"File not found: {src}")
     if a.music and not Path(a.music).exists():
         sys.exit(f"Music file not found: {a.music}")
+    log(f"Music: {a.music} (volume {a.music_volume:g})" if a.music else "Music: none")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
