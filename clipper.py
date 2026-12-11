@@ -100,7 +100,14 @@ def run_whisper(wav, model_size, language, offset):
     log(f"Transcribing on {device} (model={model_size}). Slow on CPU: use --from/--to ...")
     model = WhisperModel(model_size, device=device,
                          compute_type="float16" if device == "cuda" else "int8")
-    segs, _ = model.transcribe(str(wav), language=language, word_timestamps=True,
+    # Load the 16 kHz mono wav ourselves. This skips faster-whisper's own audio
+    # decoder (PyAV), which breaks when the PyAV version doesn't match.
+    import wave
+    import numpy as np
+    with wave.open(str(wav), "rb") as f:
+        raw = f.readframes(f.getnframes())
+    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    segs, _ = model.transcribe(audio, language=language, word_timestamps=True,
                                vad_filter=True)
     words = []
     for n, seg in enumerate(segs, 1):
