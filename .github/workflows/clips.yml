@@ -41,15 +41,15 @@ on:
         description: "Only join scenes within this many minutes of each other (0 = any distance)"
         default: "0"
       use_music:
-        description: "Use the music file saved in the repo (an .mp3/.m4a/.wav in the main folder)"
+        description: "Use the music file saved in the repo (an audio file in the main folder or a music folder)"
         type: boolean
         default: true
       music_url:
         description: "One-off music for this run only: Drive or direct link (optional)"
         default: ""
       music_volume:
-        description: "Music loudness 0.05 (quiet) to 0.4 (loud)"
-        default: "0.18"
+        description: "Music loudness: 0.2 faint, 0.4 clear, 0.8 loud"
+        default: "0.4"
       upload:
         description: "Upload to YouTube after making the clips (needs the 3 YT_ secrets)"
         type: boolean
@@ -132,15 +132,16 @@ jobs:
             if [ -f music_link.mp3 ]; then
               MUSIC=music_link.mp3          # one-off link wins
             else
-              shopt -s nullglob            # otherwise the music saved in the repo
-              for f in *.mp3 *.m4a *.wav *.ogg; do MUSIC="$f"; break; done
+              shopt -s nullglob nocaseglob   # otherwise the music saved in the repo
+              for f in *.mp3 *.m4a *.wav *.ogg *.aac *.flac *.opus music/*.mp3 music/*.m4a music/*.wav music/*.ogg music/*.aac music/*.flac music/*.opus; do MUSIC="$f"; break; done
             fi
           fi
           if [ -n "$MUSIC" ]; then
             echo "Using music: $MUSIC"
             args+=(--music "$MUSIC" --music-volume "$MVOL")
           else
-            echo "No music"
+            echo "No music found: put one audio file (mp3, m4a, wav...) in the main folder of the repo"
+            ls
           fi
           python clipper.py "${args[@]}"
 
