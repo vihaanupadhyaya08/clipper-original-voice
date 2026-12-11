@@ -24,17 +24,18 @@ on:
         description: "Gemini model (falls back automatically if it is retired)"
         default: "gemini-3.5-flash"
       style:
-        description: "story = full story from start to end. cliffhanger = hook + suspense, ends unresolved"
+        description: "highlights = edit of only the best scenes. story = full story start to end. cliffhanger = hook + suspense"
         type: choice
         options:
+          - highlights
           - story
           - cliffhanger
-        default: story
+        default: highlights
       min_seconds:
-        description: "Shortest clip in seconds (blank = 60 for story, 30 for cliffhanger)"
+        description: "Shortest clip in seconds (blank = 60 for story, 30 for the others)"
         default: ""
       max_seconds:
-        description: "Longest clip in seconds (blank = 120 for story, 75 for cliffhanger)"
+        description: "Longest clip in seconds (blank = 90 highlights, 120 story, 75 cliffhanger)"
         default: ""
       max_span_minutes:
         description: "Only join scenes within this many minutes of each other (0 = any distance)"
