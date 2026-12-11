@@ -23,8 +23,12 @@ on:
       gemini_model:
         description: "Gemini model (falls back automatically if it is retired)"
         default: "gemini-3.5-flash"
+      use_music:
+        description: "Use the music file saved in the repo (an .mp3/.m4a/.wav in the main folder)"
+        type: boolean
+        default: true
       music_url:
-        description: "Background music: Drive or direct link to an mp3 (optional)"
+        description: "One-off music for this run only: Drive or direct link (optional)"
         default: ""
       music_volume:
         description: "Music loudness 0.05 (quiet) to 0.4 (loud)"
@@ -80,11 +84,11 @@ jobs:
           if echo "$MUSIC_URL" | grep -q "drive.google.com"; then
             ID=$(echo "$MUSIC_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
             [ -n "$ID" ] || { echo "Could not find the file ID in the Drive link"; exit 1; }
-            gdown "$ID" -O music.mp3
+            gdown "$ID" -O music_link.mp3
           else
-            curl -L --fail -o music.mp3 "$MUSIC_URL"
+            curl -L --fail -o music_link.mp3 "$MUSIC_URL"
           fi
-          ls -lh music.mp3
+          ls -lh music_link.mp3
 
       - name: Make clips
         env:
@@ -94,12 +98,27 @@ jobs:
           TFROM: ${{ inputs.time_from }}
           TTO: ${{ inputs.time_to }}
           MVOL: ${{ inputs.music_volume }}
+          USE_MUSIC: ${{ inputs.use_music }}
           GMODEL: ${{ inputs.gemini_model }}
         run: |
           args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL")
           [ -n "$TFROM" ] && args+=(--from "$TFROM")
           [ -n "$TTO" ] && args+=(--to "$TTO")
-          [ -f music.mp3 ] && args+=(--music music.mp3 --music-volume "$MVOL")
+          MUSIC=""
+          if [ "$USE_MUSIC" = "true" ]; then
+            if [ -f music_link.mp3 ]; then
+              MUSIC=music_link.mp3          # one-off link wins
+            else
+              shopt -s nullglob            # otherwise the music saved in the repo
+              for f in *.mp3 *.m4a *.wav *.ogg; do MUSIC="$f"; break; done
+            fi
+          fi
+          if [ -n "$MUSIC" ]; then
+            echo "Using music: $MUSIC"
+            args+=(--music "$MUSIC" --music-volume "$MVOL")
+          else
+            echo "No music"
+          fi
           python clipper.py "${args[@]}"
 
       - name: Save clips
