@@ -647,15 +647,50 @@ def slug(s):
 
 
 # ----------------------------------------------------------------------- YouTube
+def explain_upload_error(msg):
+    m = msg.lower()
+    if "invalid_grant" in m:
+        return ("The YouTube refresh token expired or was revoked. Tokens made while the Google consent screen "
+                "is in 'Testing' last only 7 days. Make a new one in the OAuth Playground and update the "
+                "YT_REFRESH_TOKEN secret.")
+    if "invalid_client" in m or "unauthorized_client" in m:
+        return "YT_CLIENT_ID / YT_CLIENT_SECRET do not match the client that made the refresh token."
+    if "missing secret" in m:
+        return "Add the missing secret in Settings > Secrets and variables > Actions."
+    if "quotaexceeded" in m or "exceeded your quota" in m:
+        return "The daily YouTube API quota is used up. Try again tomorrow."
+    if "uploadlimitexceeded" in m:
+        return "This channel hit YouTube's daily upload limit. Try again tomorrow."
+    if "youtubesignuprequired" in m or "channelnotfound" in m or "no channel" in m:
+        return "The signed-in Google account has no YouTube channel. Create one first."
+    if "accessnotconfigured" in m or "has not been used" in m or "is disabled" in m:
+        return "Turn on 'YouTube Data API v3' in your Google Cloud project."
+    if "insufficient" in m or "forbidden" in m:
+        return "Missing permission. Authorise again with the scope https://www.googleapis.com/auth/youtube.upload."
+    if "http 401" in m:
+        return "YouTube rejected the login. Make a new refresh token."
+    return ""
+
+
+def summary(md):
+    """Text shown on the run's Summary page in GitHub Actions."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(md + "\n")
+        except OSError:
+            pass
+
+
 def access_token():
     try:
-        r = http_json(TOKEN_URL, form={"client_id": os.environ["YT_CLIENT_ID"],
-                                       "client_secret": os.environ["YT_CLIENT_SECRET"],
-                                       "refresh_token": os.environ["YT_REFRESH_TOKEN"],
-                                       "grant_type": "refresh_token"})
+        return http_json(TOKEN_URL, form={"client_id": os.environ["YT_CLIENT_ID"],
+                                          "client_secret": os.environ["YT_CLIENT_SECRET"],
+                                          "refresh_token": os.environ["YT_REFRESH_TOKEN"],
+                                          "grant_type": "refresh_token"})["access_token"]
     except KeyError as e:
-        sys.exit(f"Missing {e}. Set YT_CLIENT_ID, YT_CLIENT_SECRET and YT_REFRESH_TOKEN.")
-    return r["access_token"]
+        raise RuntimeError(f"Missing secret {e}")
 
 
 def upload_video(path, title, description, tags, privacy, publish_at, token):
@@ -684,11 +719,26 @@ def upload_video(path, title, description, tags, privacy, publish_at, token):
 
 
 def upload_all(out_dir, privacy, interval_hours):
-    manifest = json.loads((out_dir / "clips.json").read_text(encoding="utf-8"))
-    token = access_token()
+    mf = out_dir / "clips.json"
+    if not mf.exists():
+        summary("### YouTube upload\nNothing to upload: no clips were made.")
+        sys.exit(f"{mf} not found: nothing to upload.")
+    manifest = json.loads(mf.read_text(encoding="utf-8"))
+    try:
+        token = access_token()
+    except Exception as e:
+        msg = f"YouTube sign-in failed: {e}"
+        hint = explain_upload_error(msg)
+        log(msg)
+        if hint:
+            log(hint)
+        summary(f"### YouTube upload FAILED\n{msg}\n\n{hint}")
+        sys.exit(1)
     now = datetime.now(timezone.utc)
+    rows, failed, done = [], 0, 0
     for i, c in enumerate(manifest):
         if c.get("youtube_url"):
+            rows.append(f"- {c['title']}: already uploaded {c['youtube_url']}")
             continue
         when = None
         if interval_hours > 0:
@@ -699,13 +749,24 @@ def upload_all(out_dir, privacy, interval_hours):
             vid = upload_video(out_dir / c["file"], c["title"], desc, c["hashtags"],
                                privacy, when, token)
             c["youtube_url"] = f"https://youtu.be/{vid}"
+            done += 1
             log("  ->", c["youtube_url"])
+            rows.append(f"- OK {c['title']}: {c['youtube_url']}")
         except Exception as e:
-            log(f"  upload failed: {e}")
-        (out_dir / "clips.json").write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    log("Note: YouTube keeps uploads from new API projects private. "
-        "Set them to public in YouTube Studio if needed.")
+            failed += 1
+            hint = explain_upload_error(str(e))
+            log(f"  UPLOAD FAILED: {e}")
+            if hint:
+                log("  " + hint)
+            rows.append(f"- FAILED {c['title']}: {str(e)[:200]} {hint}")
+        mf.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    log(f"Uploaded {done} of {len(manifest)} clips" + (f", {failed} failed" if failed else ""))
+    note = ("Find them in YouTube Studio > Content. Uploads from a new Google API project are kept "
+            "private until you set them to public there.")
+    summary("### YouTube upload\n" + "\n".join(rows) + f"\n\n{note}")
+    log(note)
+    if failed:
+        sys.exit(1)
 
 
 # --------------------------------------------------------------------------- main
