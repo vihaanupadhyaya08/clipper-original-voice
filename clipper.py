@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Long video (movie/series/podcast) -> short 9:16 story clips with a strong hook,
-rising suspense, a cliffhanger ending and catchy subtitles -> optional YouTube upload.
+"""Long video (movie/series/podcast) -> short 9:16 clips that tell a complete story (or a
+hook + cliffhanger), with catchy subtitles and music -> optional YouTube upload.
 
   python clipper.py movie.mp4 --clips 3 [--from 0:20:00 --to 0:50:00] [--upload]
 
@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 START_PAD, END_PAD = 0.08, 0.20   # seconds of breathing room around speech
-MAX_GAP = 2.5                     # don't join consecutive sentences across a bigger silence
+MAX_GAP = 1.2                     # pauses longer than this are cut out (no dead air)
 HOOK_SECONDS = 3.2                # how long the on-screen hook text stays
 FADE_OUT = 0.5                    # fade to black on the cliffhanger
 
@@ -236,33 +236,89 @@ TRANSCRIPT:
     return "(no story outline available)"
 
 
-def compose_clips(units, outline, n, lo, hi, model):
-    """Pass 2: build mini-stories: hook -> context -> escalation -> cliffhanger."""
-    prompt = f"""You are a top short-form editor (YouTube Shorts / TikTok) making a gripping trailer-style clip from a movie, series or video.
+def compose_cliffhanger(units, outline, n, lo, hi, model, max_span_min=0):
+    """Pass 2: build mini-stories engineered to hold attention to the last second."""
+    span_rule = (f"\n- Keep every clip inside ONE stretch of the story: all sentences of a clip must have "
+                 f"timestamps within {max_span_min:g} minutes of each other. Do not jump across the film."
+                 if max_span_min > 0 else "")
+    prompt = f"""You are the world's best short-form editor. Your clips are watched to the very end because every second earns the next one. You are making {n} candidate clips (YouTube Shorts / TikTok) from a movie, series or video. Only the best will be kept, so make each one excellent.
 
 STORY OUTLINE (so you understand the whole story):
 {outline}
 
-Build {n} different clips. Each clip is an ordered list of sentence ids, played in the order you give, and MUST follow this structure:
-1. HOOK (first 1-2 sentences, under 5 seconds): the most gripping line in the story: a shock, threat, accusation, secret, impossible question or twist. It may come from late in the film. Never start with greetings or small talk.
-2. CONTEXT (1-3 sentences): just enough from EARLIER scenes so a stranger understands who is involved and what is at stake. You may combine up to 3 different scenes. Make sure the clip explains who "he/she/they" are.
-3. ESCALATION (1-3 sentences): rising stakes, conflict, lies being exposed, time running out.
-4. CLIFFHANGER (last 1-2 sentences): END on an unresolved moment: an unanswered question, a threat hanging, a door about to open, a decision not yet revealed. NEVER include the answer or resolution. Stop right before the payoff so viewers must watch the full film.
+Each clip is an ordered list of sentence ids, played in the order you give. Build every clip like this:
+
+1. HOOK (first 1-2 sentences, 5 seconds at most): the single most gripping line in the whole story: a shocking confession, a threat, an accusation, a secret, an impossible question, a twist. It must make a stranger think "WHAT? who? why?" within 2 seconds. It may come from late in the story. Pick a SHORT punchy line (under 6 seconds). Never open with greetings, thanks, small talk or slow setup.
+2. OPEN LOOP: the hook must raise a question that stays unanswered until the very end. Viewers stay to get the answer.
+3. CONTEXT (1-3 short sentences) from EARLIER scenes, only what a stranger needs to understand who is involved and what is at stake. You may combine up to 3 different scenes. Resolve vague "he/she/they" so it is clear who is who.
+4. ESCALATION: every few seconds something NEW must happen (a reveal, a threat, a lie exposed, a reversal, an emotional spike). Each beat must be MORE tense than the last. Cut every slow, explanatory or repeated sentence. Prefer short punchy lines and quick back-and-forth between speakers.
+5. CLIFFHANGER (last 1-2 sentences): end at the PEAK of tension, one beat BEFORE the answer: an unanswered question, a threat hanging, a door about to open, a decision not yet revealed. NEVER include the answer to the open loop and never end on a calm or resolved line.
+
+If the video is not a story (a lecture, podcast, tutorial, interview), adapt the same shape: hook = the most surprising claim or question, then the minimum context, then build curiosity, and end with the key question or teaser left unanswered.
 
 Rules:
-- Total length per clip: {lo}-{hi} seconds (add up the durations).
+- Total length per clip: {lo}-{hi} seconds (add up the durations). Shorter and denser beats longer.
 - Use only ids from the transcript. Never invent ids. Different clips must use different sentences.
-- Prefer scenes with strong dialogue and emotion. Skip credits, filler, exposition dumps.
-- Each clip must make sense on its own, with a clear beginning, middle and a hanging end.
+- Avoid credits, filler, greetings, exposition dumps and any line that deflates the tension.{span_rule}
+- Each clip must make sense on its own, with a hook, rising tension and a hanging end.
 
 Return ONLY a JSON array:
-[{{"title": "catchy title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS teaser shown on screen, creates curiosity", "description": "one or two sentences that tease without spoiling", "hashtags": ["..."], "ids": [80, 81, 12, 13, 14, 45, 46, 47], "cliffhanger": "the unanswered question the clip ends on"}}]
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap, e.g. HE LIED TO EVERYONE", "description": "one or two sentences that tease without spoiling", "hashtags": ["..."], "ids": [80, 81, 12, 13, 14, 45, 46, 47], "cliffhanger": "the unanswered question the clip ends on"}}]
 Write title, hook_text and description in the language of the dialogue.
 
 TRANSCRIPT:
 {transcript_text(units)}"""
     res = ask_gemini(prompt, model)
     return res if isinstance(res, list) else []
+
+
+def compose_story(units, outline, n, lo, hi, model):
+    """Pass 2 (story style): each short retells the whole story from start to end."""
+    prompt = f"""You are the world's best short-form editor. Make {n} candidate SHORTS that each tell a COMPLETE STORY from beginning to end in {lo}-{hi} seconds. A viewer who has never seen the video must understand the whole story, feel it is finished and satisfying, and be unable to stop watching. Only the best candidates will be kept.
+
+STORY OUTLINE (so you understand the whole story):
+{outline}
+
+Build each clip as a condensed retelling in CHRONOLOGICAL order (ids ascending) of the whole story, from the very beginning of the video to its real ending:
+1. COLD OPEN (optional, ONE short sentence, under 5 seconds): the single most shocking or intriguing line from LATER in the story, shown first as a teaser. Put its id in "cold_open_ids" and do not repeat it in "ids". Skip it if the opening already hooks.
+2. SETUP (about the first 10-15 seconds): who the main people are, what they want, what normal looks like. Start from the actual beginning of the video and make the very first line grab attention.
+3. INCITING INCIDENT: the event that starts the trouble.
+4. RISING CONFLICT (most of the clip): the 3-5 strongest beats in order, each MORE intense than the last. From each beat take only the best 1-3 sentences: the most emotional, shocking, surprising or funny ones.
+5. CLIMAX: the peak confrontation, twist or decision.
+6. ENDING: the real outcome from the end of the video. It must resolve what the story set up, so the story feels complete and satisfying.
+
+If the video is not a story (a lecture, podcast, tutorial, interview), keep the same shape: the opening question or topic, the key steps or ideas in order, the strongest moments, and the conclusion or answer at the end.
+
+Rules:
+- Total length per clip: {lo}-{hi} seconds (add up the durations). Never shorter than {lo} seconds.
+- The clip must span the video from its start to its end, not just one part of it.
+- Use only ids from the transcript. Never invent ids. Cut greetings, filler, repeated lines, slow explanations and anything that does not move the story forward.
+- Every few seconds something new must happen. Keep sentences short and punchy where possible.
+- Make sure the viewer always knows who is who (include the line that names or introduces each key person).
+- If you make more than one clip, each takes a different angle (a different character's arc, a different conflict, or a different selection of the best scenes) but each is still a complete story from beginning to end.
+
+Return ONLY a JSON array:
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap", "description": "one or two sentences that tease the story", "hashtags": ["..."], "cold_open_ids": [210], "ids": [3, 4, 9, 12, 40, 41, 77, 78, 150, 151, 198, 199], "ending": "how the story ends, in one sentence"}}]
+Write title, hook_text, description and ending in the language of the dialogue.
+
+TRANSCRIPT:
+{transcript_text(units)}"""
+    res = ask_gemini(prompt, model)
+    return res if isinstance(res, list) else []
+
+
+def compose_clips(units, outline, n, lo, hi, model, max_span_min=0, style="story"):
+    if style == "story":
+        return compose_story(units, outline, n, lo, hi, model)
+    return compose_cliffhanger(units, outline, n, lo, hi, model, max_span_min)
+
+
+def normalise_story(p, units):
+    """Story clips play in time order; only an optional cold-open teaser comes first."""
+    cold = valid_ids(p.get("cold_open_ids"), units)[:2]
+    main = sorted(i for i in set(valid_ids(p.get("ids"), units)) if i not in cold)
+    p["cold"] = cold
+    p["ids"] = cold + main
 
 
 def valid_ids(raw, units):
@@ -277,24 +333,44 @@ def valid_ids(raw, units):
     return ids
 
 
-def review_clips(units, picks, model):
-    """Pass 3: a critic scores each clip and trims or reorders it (never adds)."""
+def review_clips(units, picks, model, style="story"):
+    """Pass 3: a harsh critic scores each clip and trims it (never adds)."""
+    story = style == "story"
     blocks = []
     for k, p in enumerate(picks):
-        p["ids"] = valid_ids(p.get("ids"), units)
-        body = "\n".join(f"[{i}] {units[i]['text']}" for i in p["ids"])
+        if story:
+            normalise_story(p, units)
+        else:
+            p["ids"] = valid_ids(p.get("ids"), units)
+        body = "\n".join(
+            f"[{i}] ({units[i]['end'] - units[i]['start']:.1f}s) {units[i]['text']}"
+            + (" (cold open teaser)" if i in p.get("cold", []) else "")
+            for i in p["ids"])
         blocks.append(f"CLIP {k} - {p.get('title', '')}\n{body}")
-    prompt = f"""Review these clips as a ruthless short-form editor. Each clip lists sentences in play order.
+    if story:
+        judge = """- hook: does the very first line grab attention within 2 seconds? (10 = impossible to scroll past)
+- arc: is it a COMPLETE story? Clear beginning, rising conflict, a climax, and a real ending that resolves what was set up (10 = feels like a whole short film)
+- pace: does something new happen every 5-8 seconds, with no slow or filler lines?
+- sense: could a stranger who has not seen the film follow who is involved and what is at stake?"""
+        fix = "You may improve a clip ONLY by dropping sentences already in it (slow, confusing, repeated or weak lines). Keep the order; never add ids. You may also rewrite \"hook_text\" (3-7 word ALL CAPS teaser)."
+        keys = '"hook": 1-10, "arc": 1-10, "pace": 1-10, "sense": 1-10'
+    else:
+        judge = """- hook: does the very first line grab attention within 2 seconds? (10 = impossible to scroll past)
+- suspense: does tension rise, and does the LAST sentence leave a question, threat or reveal hanging with NO resolution?
+- pace: does something new happen every 5-8 seconds, with no slow or filler lines?
+- sense: could a stranger who has not seen the film follow who is involved and what is at stake?"""
+        fix = "You may improve a clip ONLY by reordering or dropping sentences already in it: move the strongest line to the start, drop slow, confusing or repeated sentences, and drop the last sentences if they resolve the suspense. Never add new ids. You may also rewrite \"hook_text\" (3-7 word ALL CAPS teaser)."
+        keys = '"hook": 1-10, "suspense": 1-10, "pace": 1-10, "sense": 1-10'
+    prompt = f"""You are a ruthless short-form editor deciding which clips will keep strangers watching to the last second. Each clip lists sentences in play order.
 
-For each clip judge:
-- hook: does the very first line grab attention in 2 seconds?
-- sense: could a stranger who has not seen the film follow it?
-- cliffhanger: does the LAST sentence leave a question, threat or reveal hanging, with no resolution?
+Score every clip from 1 to 10 on:
+{judge}
+Be harsh. Most clips deserve 4-7. Only truly gripping ones deserve 9-10.
 
-You may fix a clip ONLY by reordering or dropping sentences already in it (for example drop the last sentences if they resolve the suspense, move the strongest line to the start, drop confusing sentences). Never add new ids.
+{fix}
 
 Return ONLY a JSON array with one item per clip:
-[{{"index": 0, "score": 1-10, "ids": [ordered ids to keep]}}]
+[{{"index": 0, {keys}, "ids": [ids to keep, in play order], "hook_text": "optional better teaser"}}]
 
 {chr(10).join(blocks)}"""
     res = ask_gemini(prompt, model, fatal=False)
@@ -303,10 +379,23 @@ Return ONLY a JSON array with one item per clip:
     for r in res:
         try:
             p = picks[int(r["index"])]
-            p["score"] = float(r.get("score", 5))
+            hook, pace, sense = float(r["hook"]), float(r["pace"]), float(r["sense"])
+            mid = float(r["arc"] if story else r["suspense"])
+            score = (0.25 * hook + 0.30 * mid + 0.20 * pace + 0.25 * sense) if story \
+                else (0.35 * hook + 0.25 * mid + 0.20 * pace + 0.20 * sense)
+            if sense < 5:                          # confusing clips are never good
+                score *= 0.6
+            p["score"] = round(score, 1)
             new = valid_ids(r.get("ids"), units)
             if new and set(new) <= set(p["ids"]):
-                p["ids"] = new
+                if story:
+                    cold = [i for i in p.get("cold", []) if i in new]
+                    p["ids"] = cold + sorted(i for i in new if i not in cold)
+                    p["cold"] = cold
+                else:
+                    p["ids"] = new
+            if str(r.get("hook_text") or "").strip():
+                p["hook_text"] = str(r["hook_text"]).strip()
         except (KeyError, ValueError, IndexError, TypeError):
             continue
     return picks
@@ -328,7 +417,7 @@ def make_runs(ids, units, duration):
     return runs
 
 
-def plan_clips(units, picks, n, lo, hi, duration):
+def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="story"):
     plans, used = [], set()
     for p in sorted(picks, key=lambda p: -float(p.get("score", 5))):
         ids = valid_ids(p.get("ids"), units)
@@ -337,17 +426,21 @@ def plan_clips(units, picks, n, lo, hi, duration):
         runs = make_runs(ids, units, duration)
         total = sum(r["end"] - r["start"] for r in runs)
         title = str(p.get("title", "clip"))[:80]
-        if not (lo * 0.6 <= total <= hi * 1.2):
+        if not (lo * (0.85 if style == "story" else 0.6) <= total <= hi * 1.2):
             log(f"Skipping '{title}': {total:.0f}s is outside {lo}-{hi}s")
             continue
-        if len(set(ids) & used) > 0.3 * len(ids):
+        span = max(units[i]["start"] for i in ids) - min(units[i]["start"] for i in ids)
+        if max_span_min > 0 and span > max_span_min * 60:
+            log(f"Skipping '{title}': scenes are {span / 60:.0f} min apart (limit {max_span_min:g})")
+            continue
+        if len(set(ids) & used) > (0.6 if style == "story" else 0.3) * len(ids):
             log(f"Skipping '{title}': overlaps a better clip")
             continue
         used |= set(ids)
         tags = [str(t).lstrip("#") for t in (p.get("hashtags") or []) if str(t).strip()]
         plans.append({"title": title, "hook_text": str(p.get("hook_text") or title),
                       "description": str(p.get("description", "")), "hashtags": tags,
-                      "cliffhanger": str(p.get("cliffhanger", "")),
+                      "ending": str(p.get("ending") or p.get("cliffhanger") or ""),
                       "score": p.get("score"), "runs": runs, "duration": total})
         if len(plans) == n:
             break
@@ -425,10 +518,17 @@ def build_ass(units, runs, hook_text, size):
 
 
 # ------------------------------------------------------------------------ render
-def render(src, plan, units, out_path, vertical, music=None, music_vol=0.18):
+def render(src, plan, units, out_path, vertical, music=None, music_vol=0.18, crop=False):
     if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap
         size = (1080, 1920, 84, 7, 520, 260, 16)
-        fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
+        if crop:                       # fill the screen, cutting off the sides
+            fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
+        else:                          # whole frame visible, blurred copy behind it
+            fit = ("split=2[bg][fg];"
+                   "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                   "scale=216:384,boxblur=6:2,scale=1080:1920,eq=brightness=-0.08[bgb];"
+                   "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs];"
+                   "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1")
     else:
         size = (1280, 720, 52, 4, 60, 50, 30)
         fit = ("scale=1280:720:force_original_aspect_ratio=decrease,"
@@ -549,9 +649,14 @@ def main():
     ap.add_argument("--to", dest="t_to", default=None, help="end, e.g. 0:50:00")
     ap.add_argument("--gemini-model", default="gemini-3.5-flash",
                     help="falls back to other models automatically if this one is retired")
-    ap.add_argument("--min-sec", type=int, default=30)
-    ap.add_argument("--max-sec", type=int, default=75)
+    ap.add_argument("--max-span-min", type=float, default=0,
+                    help="only combine scenes that are within this many minutes of each other (0 = no limit)")
+    ap.add_argument("--style", default="story", choices=["story", "cliffhanger"],
+                    help="story = complete story start to end; cliffhanger = hook + suspense, ends unresolved")
+    ap.add_argument("--min-sec", type=int, default=None, help="default 60 (story) or 30 (cliffhanger)")
+    ap.add_argument("--max-sec", type=int, default=None, help="default 120 (story) or 75 (cliffhanger)")
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
+    ap.add_argument("--crop", action="store_true", help="fill 9:16 by cropping the sides instead of blur-fit")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
     ap.add_argument("--music-volume", type=float, default=0.18, help="music loudness, 0.05 quiet - 0.4 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
@@ -560,6 +665,10 @@ def main():
     ap.add_argument("--interval-hours", type=float, default=0,
                     help="schedule uploads this many hours apart (0 = upload now)")
     a = ap.parse_args()
+    if a.min_sec is None:
+        a.min_sec = 60 if a.style == "story" else 30
+    if a.max_sec is None:
+        a.max_sec = 120 if a.style == "story" else 75
 
     if a.upload_dir:
         return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours)
@@ -581,14 +690,16 @@ def main():
 
     log("1/3 Reading the whole story...")
     outline = analyse_story(units, a.gemini_model)
-    log("2/3 Building hook -> suspense -> cliffhanger clips...")
-    picks = compose_clips(units, outline, a.clips + 2, a.min_sec, a.max_sec, a.gemini_model)
+    log("2/3 Writing candidate " + ("full-story shorts (start to end)..." if a.style == "story" else "hook -> suspense -> cliffhanger clips..."))
+    picks = compose_clips(units, outline, max(a.clips * 2, a.clips + 3), a.min_sec, a.max_sec,
+                          a.gemini_model, a.max_span_min, a.style)
     if not picks:
         sys.exit("Gemini returned no clips. Try again.")
-    log("3/3 Reviewing and tightening them...")
-    picks = review_clips(units, picks, a.gemini_model)
+    log("3/3 Scoring them harshly and keeping only the best...")
+    picks = review_clips(units, picks, a.gemini_model, a.style)
 
-    plans = plan_clips(units, picks, a.clips, a.min_sec, a.max_sec, data["duration"])
+    plans = plan_clips(units, picks, a.clips, a.min_sec, a.max_sec, data["duration"],
+                       a.max_span_min, a.style)
     if not plans:
         sys.exit("No usable clips. Try again or change --min-sec/--max-sec.")
     if len(plans) < a.clips:
@@ -598,10 +709,10 @@ def main():
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
         log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
-        render(src, plan, units, out, not a.landscape, a.music, a.music_volume)
+        render(src, plan, units, out, not a.landscape, a.music, a.music_volume, a.crop)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
-                         "cliffhanger": plan["cliffhanger"],
+                         "ending": plan["ending"],
                          "duration": round(plan["duration"], 1)})
     (out_dir / "clips.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
