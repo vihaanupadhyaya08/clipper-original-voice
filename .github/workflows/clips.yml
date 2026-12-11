@@ -153,7 +153,6 @@ jobs:
 
       - name: Upload to YouTube
         if: ${{ inputs.upload }}
-        continue-on-error: true
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -161,7 +160,9 @@ jobs:
           PRIVACY: ${{ inputs.privacy }}
         run: |
           if [ -z "$YT_REFRESH_TOKEN" ]; then
-            echo "No YouTube secrets set, skipping upload. Clips are in the artifact."
+            echo "::warning::No YouTube secrets set, so nothing was uploaded. The clips are in the artifact."
+            echo "### YouTube upload skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "The secret YT_REFRESH_TOKEN is missing (also needs YT_CLIENT_ID and YT_CLIENT_SECRET). The clips are in the Artifacts below." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           python clipper.py --upload-dir clips --privacy "$PRIVACY"
