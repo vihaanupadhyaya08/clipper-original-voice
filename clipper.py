@@ -177,25 +177,41 @@ def parse_json(text):
     return json.loads(text[min(starts):max(text.rfind("]"), text.rfind("}")) + 1])
 
 
+FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+_working = {}                      # remembers which model answered, to skip dead ones
+
+
 def ask_gemini(prompt, model_name, fatal=True):
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not key:
         sys.exit("Set GEMINI_API_KEY (free key: aistudio.google.com/apikey)")
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6}}
+    order = []
+    for m in ([_working["m"]] if "m" in _working else []) + [model_name] + FALLBACK_MODELS:
+        if m and m not in order:
+            order.append(m)
     err = None
-    for attempt in range(3):
-        try:
-            r = http_json(GEMINI_URL.format(model=model_name), data=body,
-                          headers={"x-goog-api-key": key})
-            parts = r["candidates"][0]["content"]["parts"]
-            return parse_json("".join(p.get("text", "") for p in parts))
-        except Exception as e:
-            err = e
-            log(f"Gemini attempt {attempt + 1} failed: {e}")
-            time.sleep(20 if "429" in str(e) else 3)
+    for m in order:
+        for attempt in range(2):
+            try:
+                r = http_json(GEMINI_URL.format(model=m), data=body,
+                              headers={"x-goog-api-key": key})
+                parts = r["candidates"][0]["content"]["parts"]
+                out = parse_json("".join(p.get("text", "") for p in parts))
+                if _working.get("m") != m:
+                    log(f"Using Gemini model: {m}")
+                _working["m"] = m
+                return out
+            except Exception as e:
+                err = e
+                msg = str(e)
+                log(f"Gemini ({m}) attempt {attempt + 1} failed: {msg[:200]}")
+                if "HTTP 404" in msg or "NOT_FOUND" in msg:
+                    break                      # model retired: try the next one
+                time.sleep(20 if "429" in msg else 3)
     if fatal:
-        sys.exit(f"Gemini failed: {err}")
+        sys.exit(f"Gemini failed on every model: {err}")
     return None
 
 
@@ -531,7 +547,8 @@ def main():
     ap.add_argument("--language", default=None, help="e.g. en (default: auto)")
     ap.add_argument("--from", dest="t_from", default=None, help="start, e.g. 0:20:00")
     ap.add_argument("--to", dest="t_to", default=None, help="end, e.g. 0:50:00")
-    ap.add_argument("--gemini-model", default="gemini-2.5-flash")
+    ap.add_argument("--gemini-model", default="gemini-3.5-flash",
+                    help="falls back to other models automatically if this one is retired")
     ap.add_argument("--min-sec", type=int, default=30)
     ap.add_argument("--max-sec", type=int, default=75)
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
