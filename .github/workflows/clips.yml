@@ -1,94 +1,40 @@
-# Put this file in your repo at: .github/workflows/clips.yml
-# Then: Actions tab > "Make clips" > Run workflow.
-name: Make clips
+name: ClipForge
 
 on:
+  schedule:
+    - cron: "0 9 * * *"
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Link to the video: a direct .mp4/.mkv/.mov/.webm link, a Dropbox share link, or a public Google Drive link"
-        required: true
-      clips:
-        description: "How many clips: auto = as many as there are good scenes, or a number like 3"
-        default: "auto"
-      max_clips:
-        description: "Most clips to make when clips is auto"
-        default: "8"
-      min_score:
-        description: "Auto mode: only keep clips the AI critic scores at least this (1-10)"
-        default: "7"
-      model:
-        description: "Whisper model: tiny / base / small (bigger = slower)"
-        default: "base"
-      time_from:
-        description: "Only use the video from here, e.g. 0:20:00 (optional)"
+        description: "One-off link (optional). Leave empty to use the queue"
+        required: false
         default: ""
-      time_to:
-        description: "...until here, e.g. 0:50:00 (optional)"
-        default: ""
-      gemini_model:
-        description: "Gemini model (falls back automatically if it is retired)"
-        default: "gemini-3.5-flash"
+      target:
+        description: "Length of each Short in seconds"
+        default: "45"
+      max_shorts:
+        description: "Most Shorts to make from each movie"
+        default: "6"
+      voice:
+        description: "Gemini voice (Kore, Puck, Charon, Fenrir, Aoede...)"
+        default: "Orus"
       style:
-        description: "highlights = edit of only the best scenes. story = full story start to end. cliffhanger = hook + suspense"
-        type: choice
-        options:
-          - highlights
-          - story
-          - cliffhanger
-        default: highlights
-      min_seconds:
-        description: "Shortest clip in seconds (blank = 20 highlights, 30 cliffhanger, 60 story)"
-        default: ""
-      max_seconds:
-        description: "Longest clip in seconds (blank = 50 highlights, 75 cliffhanger, 120 story)"
-        default: ""
-      layout:
-        description: "square = 1:1 picture that follows the main characters. full = whole 16:9 frame on a blurred background. fill = crop the sides to fill the screen"
-        type: choice
-        options:
-          - square
-          - full
-          - fill
-        default: square
-      max_span_minutes:
-        description: "Only join scenes within this many minutes of each other (0 = any distance)"
-        default: "0"
-      use_music:
-        description: "Use the music file saved in the repo (an audio file in the main folder or a music folder)"
-        type: boolean
-        default: true
-      music_url:
-        description: "One-off music for this run only: Drive or direct link (optional)"
-        default: ""
-      music_volume:
-        description: "Music loudness: 0.2 faint, 0.4 clear, 0.8 loud"
-        default: "0.4"
-      upload:
-        description: "Upload to YouTube after making the clips (needs the 3 YT_ secrets)"
-        type: boolean
-        default: true
+        description: "Narration style"
+        default: "deep, calm, ominous cinematic narrator"
       privacy:
-        description: "YouTube visibility when not scheduled (new Google projects force private anyway)"
-        type: choice
-        options:
-          - private
-          - unlisted
-          - public
-        default: private
-      schedule_daily:
-        description: "Publish one short per day at post_time (the first at the next post_time)"
-        type: boolean
-        default: true
-      post_time:
-        description: "Daily posting time, 24-hour HH:MM in your own time zone"
-        default: "18:00"
-      timezone:
-        description: "Your time zone offset from UTC, e.g. +05:30 (India) or -05:00 (US East)"
-        default: "+05:30"
+        description: "YouTube privacy (private, unlisted, public)"
+        default: "private"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: clipforge
+  cancel-in-progress: false
 
 jobs:
-  clips:
+  clip:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -97,126 +43,114 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
-      - name: Install
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          pip install faster-whisper gdown opencv-python-headless scikit-image
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --upgrade pip -q
+          pip install -r requirements.txt -q
 
-      - name: Download video
+      - name: Pick next video
+        id: pick
+        timeout-minutes: 45
         env:
-          URL: ${{ inputs.video_url }}
-        run: |
-          URL="$(echo "$URL" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
-          case "$URL" in
-            *drive.google.com*)
-              ID=$(echo "$URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
-              [ -n "$ID" ] || { echo "::error::Could not find the file ID in the Drive link"; exit 1; }
-              gdown "$ID" -O movie.mp4
-              ;;
-            *dropbox.com*)                  # make a Dropbox share link a direct download
-              case "$URL" in
-                *dl=0*) URL="${URL//dl=0/dl=1}" ;;
-                *dl=1*) ;;
-                *\?*) URL="$URL&dl=1" ;;
-                *) URL="$URL?dl=1" ;;
-              esac
-              curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -A "Mozilla/5.0" -o movie.mp4 "$URL"
-              ;;
-            *)                              # any direct link: .mp4 .mkv .mov .webm .avi ...
-              curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -A "Mozilla/5.0" -o movie.mp4 "$URL"
-              ;;
-          esac
-          ls -lh movie.mp4
-          if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 movie.mp4 | grep -q video; then
-            echo "::error::That link did not give a video file. It must be a direct link to the video (ending in .mp4, .mkv, .mov or .webm) or a public Google Drive link, not a web page."
-            echo "What the link returned:"; head -c 300 movie.mp4; echo
-            exit 1
-          fi
+          VIDEO_URL: ${{ inputs.video_url }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: python -u queue_manager.py pick
 
-      - name: Download music
-        if: ${{ inputs.music_url != '' }}
-        env:
-          MUSIC_URL: ${{ inputs.music_url }}
-        run: |
-          if echo "$MUSIC_URL" | grep -q "drive.google.com"; then
-            ID=$(echo "$MUSIC_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
-            [ -n "$ID" ] || { echo "Could not find the file ID in the Drive link"; exit 1; }
-            gdown "$ID" -O music_link.mp3
-          else
-            curl -L --fail -o music_link.mp3 "$MUSIC_URL"
-          fi
-          ls -lh music_link.mp3
-
-      - name: Make clips
+      - name: Run ClipForge
+        id: clipforge
+        if: steps.pick.outputs.has_job == 'true'
+        timeout-minutes: 300
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CLIPS: ${{ inputs.clips }}
-          MODEL: ${{ inputs.model }}
-          TFROM: ${{ inputs.time_from }}
-          TTO: ${{ inputs.time_to }}
-          MVOL: ${{ inputs.music_volume }}
-          USE_MUSIC: ${{ inputs.use_music }}
-          SPAN: ${{ inputs.max_span_minutes }}
-          STYLE: ${{ inputs.style }}
-          MINS: ${{ inputs.min_seconds }}
-          MAXS: ${{ inputs.max_seconds }}
-          GMODEL: ${{ inputs.gemini_model }}
-          MAXCLIPS: ${{ inputs.max_clips }}
-          MINSCORE: ${{ inputs.min_score }}
-          LAYOUT: ${{ inputs.layout }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          TARGET: ${{ inputs.target || '45' }}
+          MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
+          VOICE: ${{ inputs.voice || 'Orus' }}
+          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
         run: |
-          args=(movie.mp4 --clips "$CLIPS" --max-clips "$MAXCLIPS" --min-score "$MINSCORE" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL" --max-span-min "$SPAN" --style "$STYLE")
-          args+=(--layout "$LAYOUT")
-          [ -n "$TFROM" ] && args+=(--from "$TFROM")
-          [ -n "$TTO" ] && args+=(--to "$TTO")
-          [ -n "$MINS" ] && args+=(--min-sec "$MINS")
-          [ -n "$MAXS" ] && args+=(--max-sec "$MAXS")
-          MUSIC=""
-          if [ "$USE_MUSIC" = "true" ]; then
-            if [ -f music_link.mp3 ]; then
-              MUSIC=music_link.mp3          # one-off link wins
-            else                            # otherwise any audio file saved in the repo (up to 3 folders deep)
-              MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.aac' -o -iname '*.flac' -o -iname '*.opus' \) -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
-              if [ -z "$MUSIC" ]; then      # no audio file: a downloaded music VIDEO also works (its sound is used)
-                MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.mov' \) -not -name 'movie.mp4' -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
-              fi
-              MUSIC="${MUSIC#./}"
-            fi
-          fi
-          if [ -n "$MUSIC" ]; then
-            echo "Using music: $MUSIC"
-            args+=(--music "$MUSIC" --music-volume "$MVOL")
-          else
-            echo "::warning::No music file found. Upload one audio file (mp3, m4a, wav...) to the repo."
-            echo "Files in the repo:"; find . -maxdepth 2 -not -path './.git*' | head -n 40
-          fi
-          python clipper.py "${args[@]}"
-
-      - name: Save clips
-        uses: actions/upload-artifact@v4
-        with:
-          name: clips
-          path: clips/
+          mkdir -p output
+          python -u clipforge.py work_in/video.mp4 \
+            --target "$TARGET" \
+            --max-shorts "$MAX_SHORTS" \
+            --voice "$VOICE" \
+            --style "$STYLE" \
+            --time-budget-min 250 \
+            --out-dir output
 
       - name: Upload to YouTube
-        if: ${{ inputs.upload }}
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        continue-on-error: true
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          PRIVACY: ${{ inputs.privacy }}
-          DAILY: ${{ inputs.schedule_daily }}
-          POSTTIME: ${{ inputs.post_time }}
-          TZ_OFFSET: ${{ inputs.timezone }}
+          PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
         run: |
           if [ -z "$YT_REFRESH_TOKEN" ]; then
-            echo "::warning::No YouTube secrets set, so nothing was uploaded. The clips are in the artifact."
-            echo "### YouTube upload skipped" >> "$GITHUB_STEP_SUMMARY"
-            echo "The secret YT_REFRESH_TOKEN is missing (also needs YT_CLIENT_ID and YT_CLIENT_SECRET). The clips are in the Artifacts below." >> "$GITHUB_STEP_SUMMARY"
+            echo "YouTube secrets not set - skipping upload."
             exit 0
           fi
-          args=(--upload-dir clips --privacy "$PRIVACY")
-          [ "$DAILY" = "true" ] && args+=(--schedule-daily --post-time "$POSTTIME" --tz "$TZ_OFFSET")
-          python clipper.py "${args[@]}"
+          python -u upload_youtube.py output "$PRIVACY"
+
+      - name: Save Shorts as download
+        if: always() && steps.pick.outputs.has_job == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts-${{ github.run_number }}
+          path: output/*
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Mark done
+        if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        run: python -u queue_manager.py finish
+
+      - name: Check queue
+        id: more
+        if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        run: python -u queue_manager.py remaining
+
+      - name: Mark failed
+        if: always() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'failure'
+        run: python -u queue_manager.py fail
+
+      - name: Save progress
+        if: always()
+        run: |
+          git config user.name "clipforge-bot"
+          git config user.email "clipforge-bot@users.noreply.github.com"
+          git add state.json || true
+          git add -A queue || true
+          if ! git diff --cached --quiet; then
+            git commit -m "ClipForge progress (run #${{ github.run_number }})"
+            for i in 1 2 3 4; do
+              git pull --rebase --autostash && git push && break
+              echo "Git push attempt $i failed, retrying..."
+              sleep 5
+            done
+          fi
+
+      - name: Start next movie
+        if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VOICE: ${{ inputs.voice || 'Orus' }}
+          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
+          TARGET: ${{ inputs.target || '45' }}
+          MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
+          PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
+        run: |
+          gh workflow run clip.yml --ref "${{ github.ref_name }}" \
+            -f voice="$VOICE" \
+            -f style="$STYLE" \
+            -f target="$TARGET" \
+            -f max_shorts="$MAX_SHORTS" \
+            -f privacy="$PRIVACY"
