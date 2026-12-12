@@ -24,7 +24,7 @@ from pathlib import Path
 
 START_PAD, END_PAD = 0.08, 0.20   # seconds of breathing room around speech
 MAX_GAP = 1.2                     # pauses longer than this are cut out (no dead air)
-HOOK_SECONDS = 3.2                # how long the on-screen hook text stays
+HOOK_SECONDS = 3.5                # how long the on-screen hook text stays
 FADE_OUT = 0.5                    # fade to black on the cliffhanger
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -66,6 +66,22 @@ def hms(s):
     for p in str(s).split(":"):
         sec = sec * 60 + float(p)
     return sec
+
+
+def probe_size(src):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=width,height", "-of", "csv=p=0", str(src)], capture_output=True, text=True)
+    try:
+        w, h = out.stdout.strip().split(",")[:2]
+        return int(w), int(h)
+    except ValueError:
+        return 1920, 1080
+
+
+def has_audio(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                          "stream=codec_type", "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    return "audio" in out.stdout
 
 
 def probe_duration(src):
@@ -307,29 +323,37 @@ TRANSCRIPT:
     return res if isinstance(res, list) else []
 
 
-def compose_highlights(units, outline, n, lo, hi, model):
+def compose_highlights(units, outline, n, lo, hi, model, auto=False):
     """Pass 2 (highlights style): a rapid edit of only the most gripping moments."""
-    prompt = f"""You are the world's best short-form editor. Make {n} candidate "best moments" EDITS (YouTube Shorts) from a movie, series or video. An edit is NOT a story and does NOT need to explain the plot. It is a rapid sequence of ONLY the most gripping moments: scenes that make a stranger stop scrolling and keep watching.
+    how_many = (f"UP TO {n} different edits. Make only as many as you have enough truly great, unused moments for: "
+                f"if the video only supports 2 great edits, return 2. Never pad, never repeat a moment."
+                if auto else f"{n} candidate edits")
+    prompt = f"""You are the world's best short-form editor. Make {how_many} (YouTube Shorts) from a movie, series or video. An edit is NOT a story and does NOT need to explain the plot. It is a rapid sequence of ONLY the most gripping moments: scenes that make a stranger stop scrolling and keep watching to the very end.
 
 STORY OUTLINE (to know where the big moments are):
 {outline}
 
 What counts as a great moment (intensity 8-10 only): a shocking reveal or confession, a threat, a heated argument or confrontation, a powerful emotional line, a perfect comeback or one-liner, a big laugh, a twist, a moment of danger or desperate suspense. SKIP everything average: greetings, explanations, plot logistics, small talk, flat or slow scenes, repeated lines.
 
-For each clip choose 6-12 moments. A moment is a few CONSECUTIVE sentences (usually 1-4 sentences, 3-10 seconds) that work on their own: include the line that sets up the punch AND the punch or reaction so the moment lands. Never cut in the middle of an exchange. Rate each moment's intensity from 1 to 10 honestly and be strict: most moments in any film are below 7. Include ONLY moments you rate 8 or higher.
+THE FIRST 3 SECONDS DECIDE EVERYTHING. Most viewers swipe away in the first seconds, so:
+- The first moment must start mid-action on its strongest, shortest line. The very first sentence must be SHORT (under 3 seconds) and instantly intriguing: a shocking statement, a threat, an accusation, a surprising fact or a question. No greetings, no "so", no setup, no sentence that needs context.
+- The very first frame must already show tension or surprise, never a slow lead-in.
+- "hook_text" is shown on screen from the first frame. It must be a specific, curiosity-driven question or claim of 3-6 words in ALL CAPS about THIS clip, never generic like "WATCH THIS".
+
+Length: shorter and denser keeps viewers. Each edit should be {lo}-{hi} seconds, made of 4-8 moments. A moment is a few CONSECUTIVE sentences (usually 1-4 sentences, 3-7 seconds) that work on their own: include the line that sets up the punch AND the punch or reaction so the moment lands. Never cut in the middle of an exchange. Rate each moment's intensity from 1 to 10 honestly and be strict: most moments in any film are below 7. Include ONLY moments you rate 8 or higher.
 
 Order the moments for maximum watch time (not chronologically):
 - Start with your single strongest moment (the hook).
-- Then alternate energy (shock, then a laugh, then emotion, then tension) so it never gets flat or repetitive. Each next moment should feel at least as strong as the one before.
+- Then alternate energy (shock, then a laugh, then emotion, then tension) so it never gets flat or repetitive. Each next moment should feel at least as strong as the one before. Something new must happen every few seconds.
 - End on the most powerful or most intriguing moment of all.
 
 Rules:
-- Total length per clip: {lo}-{hi} seconds (add up the durations). If there are not enough truly great moments, make the clip shorter. NEVER pad with weak moments: quality beats length.
+- If there are not enough truly great moments, make the edit shorter. NEVER pad with weak moments: quality beats length.
 - No intro, no recap, no context scenes.
-- Use only ids from the transcript. Never invent ids. Different clips use different moments.
+- Use only ids from the transcript. Never invent ids. Different edits use different moments.
 
 Return ONLY a JSON array:
-[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser", "description": "one or two sentences that tease", "hashtags": ["..."], "moments": [{{"ids": [120, 121], "intensity": 9, "why": "confession that changes everything"}}, {{"ids": [33, 34, 35], "intensity": 8, "why": "perfect comeback"}}]}}]
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-6 word ALL CAPS on-screen teaser", "description": "one or two sentences that tease", "hashtags": ["..."], "moments": [{{"ids": [120, 121], "intensity": 9, "why": "confession that changes everything"}}, {{"ids": [33, 34, 35], "intensity": 8, "why": "perfect comeback"}}]}}]
 Write title, hook_text and description in the language of the dialogue.
 
 TRANSCRIPT:
@@ -338,9 +362,9 @@ TRANSCRIPT:
     return res if isinstance(res, list) else []
 
 
-def compose_clips(units, outline, n, lo, hi, model, max_span_min=0, style="highlights"):
+def compose_clips(units, outline, n, lo, hi, model, max_span_min=0, style="highlights", auto=False):
     if style == "highlights":
-        return compose_highlights(units, outline, n, lo, hi, model)
+        return compose_highlights(units, outline, n, lo, hi, model, auto)
     if style == "story":
         return compose_story(units, outline, n, lo, hi, model)
     return compose_cliffhanger(units, outline, n, lo, hi, model, max_span_min)
@@ -400,7 +424,7 @@ def review_clips(units, picks, model, style="highlights"):
             body = "\n".join(fmt(i) for i in p["ids"])
         blocks.append(f"CLIP {k} - {p.get('title', '')}\n{body}")
     if style == "highlights":
-        judge = """- hook: is the FIRST moment impossible to scroll past? (10 = shocking, funny or intense within 2 seconds)
+        judge = """- hook: is the FIRST moment impossible to scroll past? Its first sentence must be short (under 3-4 seconds), start mid-action and make a stranger curious instantly. Give 4 or less to any opening with a greeting, setup, a long sentence or something that needs context. (10 = shocking, funny or intense within 2 seconds)
 - grip: is EVERY moment truly gripping, would a stranger rewatch it? One weak or average moment lowers this score a lot. (10 = every moment is a banger)
 - pace: energy and variety: shock, laugh, emotion, tension alternate, no flat stretch, each cut at least as strong as the one before, and it ends on the strongest moment
 - sense: is each moment understandable on its own (the setup and the punch are both there, nothing cut mid-exchange)?"""
@@ -481,7 +505,7 @@ def make_runs(ids, units, duration):
     return runs
 
 
-def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlights"):
+def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlights", min_score=None):
     plans, used = [], set()
     for p in sorted(picks, key=lambda p: -float(p.get("score", 5))):
         ids = valid_ids(p.get("ids"), units)
@@ -490,7 +514,10 @@ def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlig
         runs = make_runs(ids, units, duration)
         total = sum(r["end"] - r["start"] for r in runs)
         title = str(p.get("title", "clip"))[:80]
-        low = {"story": 0.85, "highlights": 0.7}.get(style, 0.6)
+        if min_score is not None and p.get("score") is not None and float(p["score"]) < min_score:
+            log(f"Skipping '{title}': score {p['score']} is below {min_score:g}")
+            continue
+        low = {"story": 0.85, "highlights": 0.75}.get(style, 0.6)
         if not (lo * low <= total <= hi * 1.2):
             log(f"Skipping '{title}': {total:.0f}s is outside {lo}-{hi}s")
             continue
@@ -525,8 +552,8 @@ def clean(raw):
     return re.sub(r"[{}\\]", "", raw).strip(".,;:\"“”()[]…—-").upper()
 
 
-def build_ass(units, runs, hook_text, size):
-    W, H, fs, outline, margin_v, hook_mv, wrap = size
+def build_ass(units, runs, hook_text, size, bar=True):
+    W, H, fs, outline, margin_v, hook_mv, wrap, bar_y = size
     dw, off = [], 0.0                          # words on the final video's timeline
     for r in runs:
         first, prev = True, ""
@@ -569,7 +596,12 @@ def build_ass(units, runs, hook_text, size):
     if hook:
         wrapped = "\\N".join(textwrap.wrap(hook, wrap))
         lines.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(HOOK_SECONDS, total))},Hook,,0,0,0,,"
-                     "{\\fad(120,250)}" + wrapped)
+                     "{\\fad(0,250)}" + wrapped)
+    if bar and total > 1:                      # thin progress bar that fills over the clip
+        bh = max(8, H // 150)
+        lines.append(f"Dialogue: 2,{ass_time(0)},{ass_time(total)},Default,,0,0,0,,"
+                     f"{{\\an7\\pos(0,{bar_y})\\bord0\\shad0\\1c&H00D7FF&\\fscx1\\t(0,{int(total * 1000)},\\fscx100)\\p1}}"
+                     f"m 0 0 l {W} 0 {W} {bh} 0 {bh}{{\\p0}}")
     for gi, g in enumerate(groups):
         nxt = groups[gi + 1][0]["t0"] if gi + 1 < len(groups) else 1e9
         for wi, w in enumerate(g):
@@ -596,9 +628,11 @@ def music_filters(k, total, music_vol, fade_at):
             f"[mix]alimiter=limit=0.95,afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
 
 
-def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop=False):
-    if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap
-        size = (1080, 1920, 84, 7, 520, 260, 16)
+def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop=False, bar=True):
+    if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap, bar y
+        sw, sh = probe_size(src)
+        panel = 1920 if crop else min(1920, round(1080 * sh / sw))
+        size = (1080, 1920, 84, 7, 520, 260, 16, 1470 if crop else (1920 + panel) // 2 - 12)
         if crop:                       # fill the screen, cutting off the sides
             fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
         else:                          # whole frame visible, blurred copy behind it
@@ -608,7 +642,7 @@ def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop
                    "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs];"
                    "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1")
     else:
-        size = (1280, 720, 52, 4, 60, 50, 30)
+        size = (1280, 720, 52, 4, 60, 50, 30, 710)
         fit = ("scale=1280:720:force_original_aspect_ratio=decrease,"
                "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1")
     runs = plan["runs"]
@@ -617,7 +651,7 @@ def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop
     src, out_path = Path(src).resolve(), Path(out_path).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "subs.ass").write_text(
-            build_ass(units, runs, plan["hook_text"], size), encoding="utf-8")
+            build_ass(units, runs, plan["hook_text"], size, bar), encoding="utf-8")
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         for r in runs:
             cmd += ["-ss", f"{r['start']:.3f}", "-t", f"{r['end'] - r['start']:.3f}",
@@ -718,7 +752,28 @@ def upload_video(path, title, description, tags, privacy, publish_at, token):
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
 
 
-def upload_all(out_dir, privacy, interval_hours):
+def parse_tz(text):
+    """'+05:30' -> minutes east of UTC."""
+    text = text.strip()
+    sign = -1 if text.startswith("-") else 1
+    hh, _, mm = text.lstrip("+-").partition(":")
+    return sign * (int(hh) * 60 + int(mm or 0))
+
+
+def first_slot(post_time, tz_minutes, now=None):
+    """Next occurrence of HH:MM (in the given time zone) that is at least 30 minutes away."""
+    now = now or datetime.now(timezone.utc)
+    tz = timezone(timedelta(minutes=tz_minutes))
+    hh, mm = (int(x) for x in post_time.split(":"))
+    local = now.astimezone(tz)
+    slot = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if slot <= local + timedelta(minutes=30):
+        slot += timedelta(days=1)
+    return slot
+
+
+def upload_all(out_dir, privacy, interval_hours, daily=None):
+    """daily = (post_time 'HH:MM', tz offset 'e.g. +05:30'): one clip per day at that time."""
     mf = out_dir / "clips.json"
     if not mf.exists():
         summary("### YouTube upload\nNothing to upload: no clips were made.")
@@ -735,23 +790,29 @@ def upload_all(out_dir, privacy, interval_hours):
         summary(f"### YouTube upload FAILED\n{msg}\n\n{hint}")
         sys.exit(1)
     now = datetime.now(timezone.utc)
+    slot0 = first_slot(daily[0], parse_tz(daily[1]), now) if daily else None
     rows, failed, done = [], 0, 0
     for i, c in enumerate(manifest):
         if c.get("youtube_url"):
             rows.append(f"- {c['title']}: already uploaded {c['youtube_url']}")
             continue
-        when = None
-        if interval_hours > 0:
+        when, label = None, "uploaded now"
+        if slot0 is not None:
+            slot = slot0 + timedelta(days=i)
+            when = slot.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            label = f"scheduled for {slot.strftime('%a %d %b %H:%M')} (UTC{daily[1]})"
+        elif interval_hours > 0:
             when = (now + timedelta(hours=interval_hours * (i + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            label = f"scheduled for {when} UTC"
         desc = (c["description"] + "\n\n" + " ".join("#" + t for t in c["hashtags"]) + " #Shorts").strip()
-        log(f"Uploading {c['file']} ...")
+        log(f"Uploading {c['file']} ({label}) ...")
         try:
             vid = upload_video(out_dir / c["file"], c["title"], desc, c["hashtags"],
                                privacy, when, token)
             c["youtube_url"] = f"https://youtu.be/{vid}"
             done += 1
             log("  ->", c["youtube_url"])
-            rows.append(f"- OK {c['title']}: {c['youtube_url']}")
+            rows.append(f"- OK {c['title']}: {c['youtube_url']} ({label})")
         except Exception as e:
             failed += 1
             hint = explain_upload_error(str(e))
@@ -761,8 +822,9 @@ def upload_all(out_dir, privacy, interval_hours):
             rows.append(f"- FAILED {c['title']}: {str(e)[:200]} {hint}")
         mf.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Uploaded {done} of {len(manifest)} clips" + (f", {failed} failed" if failed else ""))
-    note = ("Find them in YouTube Studio > Content. Uploads from a new Google API project are kept "
-            "private until you set them to public there.")
+    note = ("Find them in YouTube Studio > Content. Uploads from a new Google API project can be kept "
+            "private (and may not publish on schedule) until the project passes Google's audit: check "
+            "that scheduled videos show a 'Scheduled' date in Studio.")
     summary("### YouTube upload\n" + "\n".join(rows) + f"\n\n{note}")
     log(note)
     if failed:
@@ -774,7 +836,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", nargs="?")
-    ap.add_argument("--clips", type=int, default=3, help="how many clips to make")
+    ap.add_argument("--clips", default="auto",
+                    help="how many clips: a number, or auto = as many as there are good scenes")
+    ap.add_argument("--max-clips", type=int, default=8, help="upper limit when --clips auto")
+    ap.add_argument("--min-score", type=float, default=7.0,
+                    help="auto mode: only keep clips the critic scores at least this (1-10)")
     ap.add_argument("--out-dir", default="clips")
     ap.add_argument("--model", default="base", help="whisper: tiny/base/small/medium")
     ap.add_argument("--language", default=None, help="e.g. en (default: auto)")
@@ -787,9 +853,10 @@ def main():
     ap.add_argument("--style", default="highlights", choices=["highlights", "story", "cliffhanger"],
                     help="highlights = edit of only the most gripping scenes; story = complete story "
                          "start to end; cliffhanger = hook + suspense, ends unresolved")
-    ap.add_argument("--min-sec", type=int, default=None, help="default 60 (story) or 30 (highlights, cliffhanger)")
-    ap.add_argument("--max-sec", type=int, default=None, help="default 90 (highlights), 120 (story), 75 (cliffhanger)")
+    ap.add_argument("--min-sec", type=int, default=None, help="default 60 (story), 20 (highlights), 30 (cliffhanger)")
+    ap.add_argument("--max-sec", type=int, default=None, help="default 50 (highlights), 120 (story), 75 (cliffhanger)")
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
+    ap.add_argument("--no-progress-bar", action="store_true", help="hide the progress bar")
     ap.add_argument("--crop", action="store_true", help="fill 9:16 by cropping the sides instead of blur-fit")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
     ap.add_argument("--music-volume", type=float, default=0.4, help="music loudness relative to speech: 0.2 faint, 0.4 clear, 0.8 loud")
@@ -798,14 +865,21 @@ def main():
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--interval-hours", type=float, default=0,
                     help="schedule uploads this many hours apart (0 = upload now)")
+    ap.add_argument("--schedule-daily", action="store_true",
+                    help="publish one clip per day at --post-time (first one at the next such time)")
+    ap.add_argument("--post-time", default="18:00", help="HH:MM, local time of --tz")
+    ap.add_argument("--tz", default="+05:30", help="time zone offset for --post-time, e.g. +05:30 or -08:00")
     a = ap.parse_args()
     if a.min_sec is None:
-        a.min_sec = 60 if a.style == "story" else 30
+        a.min_sec = {"story": 60, "highlights": 20}.get(a.style, 30)
     if a.max_sec is None:
-        a.max_sec = {"highlights": 90, "story": 120}.get(a.style, 75)
+        a.max_sec = {"highlights": 50, "story": 120}.get(a.style, 75)
+    auto = str(a.clips).strip().lower() in ("auto", "0", "")
+    n_clips = a.max_clips if auto else int(a.clips)
+    daily = (a.post_time, a.tz) if a.schedule_daily else None
 
     if a.upload_dir:
-        return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours)
+        return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours, daily)
     if not a.video:
         ap.error("give a video file (or use --upload-dir)")
     src = Path(a.video).resolve()
@@ -813,7 +887,11 @@ def main():
         sys.exit(f"File not found: {src}")
     if a.music and not Path(a.music).exists():
         sys.exit(f"Music file not found: {a.music}")
+    if a.music and not has_audio(a.music):
+        sys.exit(f"The music file has no audio stream ffmpeg can read: {a.music}")
     log(f"Music: {a.music} (volume {a.music_volume:g})" if a.music else "Music: none")
+    summary(f"- Music: {a.music} at volume {a.music_volume:g}" if a.music else
+            "- Music: NONE (put an audio file in the repo's main folder)")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -829,8 +907,9 @@ def main():
             "story": "full-story shorts (start to end)",
             "cliffhanger": "hook -> suspense -> cliffhanger clips"}[a.style]
     log(f"2/3 Writing candidate {what}...")
-    picks = compose_clips(units, outline, max(a.clips * 2, a.clips + 3), a.min_sec, a.max_sec,
-                          a.gemini_model, a.max_span_min, a.style)
+    n_ask = n_clips if auto else max(n_clips * 2, n_clips + 3)
+    picks = compose_clips(units, outline, n_ask, a.min_sec, a.max_sec,
+                          a.gemini_model, a.max_span_min, a.style, auto)
     if not picks:
         sys.exit("Gemini returned no clips. Try again.")
     log("3/3 Scoring them harshly and keeping only the best...")
@@ -843,20 +922,23 @@ def main():
             if bar < 8:
                 log(f"Not enough truly great moments, lowering the bar to intensity {bar}...")
         picks = review_clips(units, picks, a.gemini_model, a.style)
-        plans = plan_clips(units, picks, a.clips, a.min_sec, a.max_sec, data["duration"],
-                           a.max_span_min, a.style)
+        plans = plan_clips(units, picks, n_clips, a.min_sec, a.max_sec, data["duration"],
+                           a.max_span_min, a.style, a.min_score if auto else None)
         if plans:
             break
     if not plans:
         sys.exit("No usable clips. Try again or change --min-sec/--max-sec.")
-    if len(plans) < a.clips:
-        log(f"Only {len(plans)} usable clips (asked for {a.clips}).")
+    if auto:
+        log(f"Auto mode: {len(plans)} clips are good enough to post.")
+    elif len(plans) < n_clips:
+        log(f"Only {len(plans)} usable clips (asked for {n_clips}).")
 
     manifest = []
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
         log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
-        render(src, plan, units, out, not a.landscape, a.music, a.music_volume, a.crop)
+        render(src, plan, units, out, not a.landscape, a.music, a.music_volume, a.crop,
+               not a.no_progress_bar)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
                          "ending": plan["ending"],
@@ -864,8 +946,10 @@ def main():
     (out_dir / "clips.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Done. {len(manifest)} clips in {out_dir}/")
+    summary("### Clips made\n" + "\n".join(
+        f"- {m['title']} ({m['duration']:.0f}s)" for m in manifest))
     if a.upload:
-        upload_all(out_dir, a.privacy, a.interval_hours)
+        upload_all(out_dir, a.privacy, a.interval_hours, daily)
 
 
 if __name__ == "__main__":
