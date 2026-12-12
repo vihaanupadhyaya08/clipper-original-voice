@@ -628,19 +628,202 @@ def music_filters(k, total, music_vol, fade_at):
             f"[mix]alimiter=limit=0.95,afade=t=out:st={fade_at:.2f}:d={FADE_OUT}[a]"]
 
 
-def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, crop=False, bar=True):
+# ------------------------------------------------------------- square layout + face tracking
+YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+             "face_detection_yunet_2023mar.onnx")
+SQ_Y = 360                         # top of the 1080x1080 square on the 1080x1920 screen
+_detector = {}
+
+
+def yunet_model():
+    path = Path.home() / ".cache" / "subtitle-clipper" / "yunet.onnx"
+    if path.exists() and path.stat().st_size > 100_000:
+        return str(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(YUNET_URL, timeout=40) as r:
+            data = r.read()
+        if len(data) < 100_000:
+            return None
+        path.write_bytes(data)
+        return str(path)
+    except Exception:
+        return None
+
+
+def make_face_detector():
+    """Returns (name, detect). detect(bgr_frame) -> [(x, y, w, h)] in frame pixels."""
+    import numpy as np
+    try:                                                   # best: YuNet (handles side views)
+        import cv2
+        model = yunet_model()
+        if model:
+            det = cv2.FaceDetectorYN.create(model, "", (320, 320), 0.6, 0.3, 500)
+
+            def detect_yunet(frame):
+                h, w = frame.shape[:2]
+                det.setInputSize((w, h))
+                _, faces = det.detect(frame)
+                return [] if faces is None else [tuple(float(v) for v in f[:4]) for f in faces]
+            detect_yunet(np.zeros((360, 640, 3), np.uint8))   # smoke test
+            return "YuNet", detect_yunet
+    except Exception as e:
+        log(f"  (YuNet not available: {str(e)[:80]})")
+    try:                                                   # fallback: cascade bundled with scikit-image
+        from skimage import data as skdata
+        from skimage.feature import Cascade
+        casc = Cascade(skdata.lbp_frontal_face_cascade_filename())
+
+        def detect_lbp(frame):
+            gray = np.dot(frame[..., ::-1].astype(np.float32), [0.299, 0.587, 0.114]).astype(np.uint8)
+            h = gray.shape[0]
+            res = casc.detect_multi_scale(img=gray, scale_factor=1.2, step_ratio=1,
+                                          min_size=(max(24, h // 12),) * 2, max_size=(h, h))
+            return [(d["c"], d["r"], d["width"], d["height"]) for d in res]
+        return "LBP cascade", detect_lbp
+    except Exception as e:
+        log(f"  (face cascade not available: {str(e)[:80]})")
+    return None, None
+
+
+def pick_center(faces, crop_w):
+    """Main character(s) in one frame -> x of the point to keep centred (frame pixels) or None."""
+    faces = [f for f in faces if f[2] * f[3] > 0]
+    if not faces:
+        return None
+    big = max(f[2] * f[3] for f in faces)
+    faces = [f for f in faces if f[2] * f[3] >= 0.25 * big]        # ignore tiny background faces
+    anchor = max(faces, key=lambda f: f[2] * f[3])
+    group = [anchor]
+    for f in faces:
+        if f is anchor:
+            continue
+        lo = min(g[0] for g in group + [f])
+        hi = max(g[0] + g[2] for g in group + [f])
+        if hi - lo <= 0.8 * crop_w:                                # fits comfortably in the square
+            group.append(f)
+    return (min(g[0] for g in group) + max(g[0] + g[2] for g in group)) / 2
+
+
+def smooth_run(vals, k=5):
+    half = k // 2
+    return [sorted(vals[max(0, i - half):i + half + 1])[len(vals[max(0, i - half):i + half + 1]) // 2]
+            for i in range(len(vals))]
+
+
+def camera_path(samples, sw, cw, fps):
+    """samples [(run, t, centre_x or None)] (source pixels) -> keyframes [(t, crop_x)].
+    A steady virtual camera: it only moves when the person moves far enough, and cuts with the scene."""
+    by_run = {}
+    for run, t, cx in samples:
+        by_run.setdefault(run, []).append((t, cx))
+    keys, prev_x = [], (sw - cw) / 2
+    deadband, maxstep = 0.10 * cw, 0.9 * cw / fps
+    for run in sorted(by_run):
+        pts = by_run[run]
+        vals = [cx for _, cx in pts]
+        known = [v for v in vals if v is not None]
+        if known:
+            last = known[0]
+            for i, v in enumerate(vals):                  # hold the last known position through gaps
+                vals[i] = last = v if v is not None else last
+            vals = smooth_run(vals)
+            targets = [min(max(v - cw / 2, 0), sw - cw) for v in vals]
+        else:
+            targets = [prev_x] * len(vals)
+        cam = targets[0]                                  # a new shot starts exactly on the person
+        t0 = pts[0][0]
+        if keys:
+            keys.append((t0 - 0.001, prev_x))
+        moving = False
+        for (t, _), tg in zip(pts, targets):
+            gap = abs(tg - cam)
+            if gap > deadband:                            # person left the comfort zone: start gliding
+                moving = True
+            elif gap < 0.02 * cw:                         # caught up: hold still again
+                moving = False
+            if moving:
+                cam += max(-maxstep, min(maxstep, tg - cam))
+            keys.append((t, cam))
+        prev_x = cam
+    out = []                                              # drop keyframes that change nothing
+    for i, k in enumerate(keys):
+        if 0 < i < len(keys) - 1 and abs(k[1] - keys[i - 1][1]) < 0.5 and abs(k[1] - keys[i + 1][1]) < 0.5:
+            continue
+        out.append(k)
+    return out
+
+
+def x_expression(keys):
+    """Piecewise-linear crop x(t) as a sum of clipped ramps (works in ffmpeg's crop filter)."""
+    if not keys:
+        return "0"
+    terms = [f"{keys[0][1]:.1f}"]
+    for (ta, va), (tb, vb) in zip(keys, keys[1:]):
+        if abs(vb - va) >= 0.5:
+            terms.append(f"{vb - va:+.1f}*clip((t-{ta:.3f})/{max(tb - ta, 0.001):.3f},0,1)")
+    return "".join(terms)
+
+
+def track_faces(src, runs, sw, sh, fps=4):
+    """Follow the main character(s) through the clip. Returns the crop x(t) expression."""
+    import numpy as np
+    cw = sh                                               # square side = full source height
+    if sw <= sh:
+        return "0", "source is not wider than tall", 0
+    if "det" not in _detector:
+        _detector["det"] = make_face_detector()
+    name, detect = _detector["det"]
+    if not detect:
+        return f"{(sw - cw) / 2:.1f}", "no face detector, centred", 0
+    fw = 640
+    fh = (round(fw * sh / sw) // 2) * 2
+    scale = sw / fw
+    samples, seen, total_samples, offset = [], 0, 0, 0.0
+    for ri, r in enumerate(runs):
+        dur = r["end"] - r["start"]
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{r['start']:.3f}", "-t", f"{dur:.3f}",
+                              "-i", str(src), "-vf", f"fps={fps},scale={fw}:{fh}", "-f", "rawvideo",
+                              "-pix_fmt", "bgr24", "-"], capture_output=True).stdout
+        size = fw * fh * 3
+        for i in range(len(raw) // size):
+            frame = np.frombuffer(raw, np.uint8, size, i * size).reshape(fh, fw, 3)
+            try:
+                c = pick_center(detect(frame), fh)        # square side in frame pixels = fh
+            except Exception:
+                c = None
+            total_samples += 1
+            seen += c is not None
+            samples.append((ri, offset + i / fps, None if c is None else c * scale))
+        offset += dur
+    keys = camera_path(samples, sw, cw, fps)
+    pct = 100 * seen // max(total_samples, 1)
+    return x_expression(keys), f"{name}, faces found in {pct}% of frames", seen
+
+
+def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, layout="square", bar=True):
+    runs = plan["runs"]
     if vertical:                       # W, H, font, outline, sub margin, hook margin, hook wrap, bar y
         sw, sh = probe_size(src)
-        panel = 1920 if crop else min(1920, round(1080 * sh / sw))
-        size = (1080, 1920, 84, 7, 520, 260, 16, 1470 if crop else (1920 + panel) // 2 - 12)
-        if crop:                       # fill the screen, cutting off the sides
+        blur = ("[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                "scale=216:384,boxblur=6:2,scale=1080:1920,eq=brightness=-0.08[bgb];")
+        if layout == "fill":           # fill the screen, cutting off the sides
+            size = (1080, 1920, 84, 7, 520, 260, 16, 1470)
             fit = "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1"
-        else:                          # whole frame visible, blurred copy behind it
-            fit = ("split=2[bg][fg];"
-                   "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                   "scale=216:384,boxblur=6:2,scale=1080:1920,eq=brightness=-0.08[bgb];"
+        elif layout == "full":         # whole 16:9 frame on a blurred background
+            panel = min(1920, round(1080 * sh / sw))
+            size = (1080, 1920, 84, 7, 520, 260, 16, (1920 + panel) // 2 - 12)
+            fit = ("split=2[bg][fg];" + blur +
                    "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs];"
                    "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1")
+        else:                          # square 1:1 that follows the main characters
+            expr, note, _ = track_faces(src, runs, sw, sh)
+            log(f"  Square layout, face tracking: {note}")
+            side = min(sw, sh)
+            size = (1080, 1920, 84, 7, 340, 110, 16, SQ_Y + 1080 - 12)
+            fit = ("split=2[bg][fg];" + blur +
+                   f"[fg]crop={side}:{side}:x='{expr}':y='(ih-{side})/2',scale=1080:1080[fgs];"
+                   f"[bgb][fgs]overlay=0:{SQ_Y},setsar=1")
     else:
         size = (1280, 720, 52, 4, 60, 50, 30, 710)
         fit = ("scale=1280:720:force_original_aspect_ratio=decrease,"
@@ -857,7 +1040,10 @@ def main():
     ap.add_argument("--max-sec", type=int, default=None, help="default 50 (highlights), 120 (story), 75 (cliffhanger)")
     ap.add_argument("--landscape", action="store_true", help="keep 16:9 instead of 9:16")
     ap.add_argument("--no-progress-bar", action="store_true", help="hide the progress bar")
-    ap.add_argument("--crop", action="store_true", help="fill 9:16 by cropping the sides instead of blur-fit")
+    ap.add_argument("--layout", default="square", choices=["square", "full", "fill"],
+                    help="square = 1:1 picture that follows the main characters; full = whole 16:9 frame on "
+                         "a blurred background; fill = crop the sides to fill the screen")
+    ap.add_argument("--crop", action="store_true", help="same as --layout fill")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
     ap.add_argument("--music-volume", type=float, default=0.4, help="music loudness relative to speech: 0.2 faint, 0.4 clear, 0.8 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
@@ -937,7 +1123,8 @@ def main():
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
         log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
-        render(src, plan, units, out, not a.landscape, a.music, a.music_volume, a.crop,
+        render(src, plan, units, out, not a.landscape, a.music, a.music_volume,
+               "fill" if a.crop else a.layout,
                not a.no_progress_bar)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
