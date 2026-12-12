@@ -6,11 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Direct link, or public Google Drive link, to the video"
+        description: "Link to the video: a direct .mp4/.mkv/.mov/.webm link, a Dropbox share link, or a public Google Drive link"
         required: true
       clips:
-        description: "How many clips"
-        default: "3"
+        description: "How many clips: auto = as many as there are good scenes, or a number like 3"
+        default: "auto"
+      max_clips:
+        description: "Most clips to make when clips is auto"
+        default: "8"
+      min_score:
+        description: "Auto mode: only keep clips the AI critic scores at least this (1-10)"
+        default: "7"
       model:
         description: "Whisper model: tiny / base / small (bigger = slower)"
         default: "base"
@@ -32,11 +38,15 @@ on:
           - cliffhanger
         default: highlights
       min_seconds:
-        description: "Shortest clip in seconds (blank = 60 for story, 30 for the others)"
+        description: "Shortest clip in seconds (blank = 20 highlights, 30 cliffhanger, 60 story)"
         default: ""
       max_seconds:
-        description: "Longest clip in seconds (blank = 90 highlights, 120 story, 75 cliffhanger)"
+        description: "Longest clip in seconds (blank = 50 highlights, 75 cliffhanger, 120 story)"
         default: ""
+      fill_screen:
+        description: "Fill the whole vertical screen (crops the sides) instead of showing the full frame on a blurred background"
+        type: boolean
+        default: false
       max_span_minutes:
         description: "Only join scenes within this many minutes of each other (0 = any distance)"
         default: "0"
@@ -55,13 +65,23 @@ on:
         type: boolean
         default: true
       privacy:
-        description: "YouTube visibility (new Google projects force private anyway)"
+        description: "YouTube visibility when not scheduled (new Google projects force private anyway)"
         type: choice
         options:
           - private
           - unlisted
           - public
         default: private
+      schedule_daily:
+        description: "Publish one short per day at post_time (the first at the next post_time)"
+        type: boolean
+        default: true
+      post_time:
+        description: "Daily posting time, 24-hour HH:MM in your own time zone"
+        default: "18:00"
+      timezone:
+        description: "Your time zone offset from UTC, e.g. +05:30 (India) or -05:00 (US East)"
+        default: "+05:30"
 
 jobs:
   clips:
@@ -84,14 +104,32 @@ jobs:
         env:
           URL: ${{ inputs.video_url }}
         run: |
-          if echo "$URL" | grep -q "drive.google.com"; then
-            ID=$(echo "$URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
-            [ -n "$ID" ] || { echo "Could not find the file ID in the Drive link"; exit 1; }
-            gdown "$ID" -O movie.mp4
-          else
-            curl -L --fail -o movie.mp4 "$URL"
-          fi
+          URL="$(echo "$URL" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+          case "$URL" in
+            *drive.google.com*)
+              ID=$(echo "$URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+              [ -n "$ID" ] || { echo "::error::Could not find the file ID in the Drive link"; exit 1; }
+              gdown "$ID" -O movie.mp4
+              ;;
+            *dropbox.com*)                  # make a Dropbox share link a direct download
+              case "$URL" in
+                *dl=0*) URL="${URL//dl=0/dl=1}" ;;
+                *dl=1*) ;;
+                *\?*) URL="$URL&dl=1" ;;
+                *) URL="$URL?dl=1" ;;
+              esac
+              curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -A "Mozilla/5.0" -o movie.mp4 "$URL"
+              ;;
+            *)                              # any direct link: .mp4 .mkv .mov .webm .avi ...
+              curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -A "Mozilla/5.0" -o movie.mp4 "$URL"
+              ;;
+          esac
           ls -lh movie.mp4
+          if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 movie.mp4 | grep -q video; then
+            echo "::error::That link did not give a video file. It must be a direct link to the video (ending in .mp4, .mkv, .mov or .webm) or a public Google Drive link, not a web page."
+            echo "What the link returned:"; head -c 300 movie.mp4; echo
+            exit 1
+          fi
 
       - name: Download music
         if: ${{ inputs.music_url != '' }}
@@ -121,8 +159,12 @@ jobs:
           MINS: ${{ inputs.min_seconds }}
           MAXS: ${{ inputs.max_seconds }}
           GMODEL: ${{ inputs.gemini_model }}
+          MAXCLIPS: ${{ inputs.max_clips }}
+          MINSCORE: ${{ inputs.min_score }}
+          FILL: ${{ inputs.fill_screen }}
         run: |
-          args=(movie.mp4 --clips "$CLIPS" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL" --max-span-min "$SPAN" --style "$STYLE")
+          args=(movie.mp4 --clips "$CLIPS" --max-clips "$MAXCLIPS" --min-score "$MINSCORE" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL" --max-span-min "$SPAN" --style "$STYLE")
+          [ "$FILL" = "true" ] && args+=(--crop)
           [ -n "$TFROM" ] && args+=(--from "$TFROM")
           [ -n "$TTO" ] && args+=(--to "$TTO")
           [ -n "$MINS" ] && args+=(--min-sec "$MINS")
@@ -131,17 +173,20 @@ jobs:
           if [ "$USE_MUSIC" = "true" ]; then
             if [ -f music_link.mp3 ]; then
               MUSIC=music_link.mp3          # one-off link wins
-            else
-              shopt -s nullglob nocaseglob   # otherwise the music saved in the repo
-              for f in *.mp3 *.m4a *.wav *.ogg *.aac *.flac *.opus music/*.mp3 music/*.m4a music/*.wav music/*.ogg music/*.aac music/*.flac music/*.opus; do MUSIC="$f"; break; done
+            else                            # otherwise any audio file saved in the repo (up to 3 folders deep)
+              MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.aac' -o -iname '*.flac' -o -iname '*.opus' \) -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
+              if [ -z "$MUSIC" ]; then      # no audio file: a downloaded music VIDEO also works (its sound is used)
+                MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.mov' \) -not -name 'movie.mp4' -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
+              fi
+              MUSIC="${MUSIC#./}"
             fi
           fi
           if [ -n "$MUSIC" ]; then
             echo "Using music: $MUSIC"
             args+=(--music "$MUSIC" --music-volume "$MVOL")
           else
-            echo "No music found: put one audio file (mp3, m4a, wav...) in the main folder of the repo"
-            ls
+            echo "::warning::No music file found. Upload one audio file (mp3, m4a, wav...) to the repo."
+            echo "Files in the repo:"; find . -maxdepth 2 -not -path './.git*' | head -n 40
           fi
           python clipper.py "${args[@]}"
 
@@ -158,6 +203,9 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           PRIVACY: ${{ inputs.privacy }}
+          DAILY: ${{ inputs.schedule_daily }}
+          POSTTIME: ${{ inputs.post_time }}
+          TZ_OFFSET: ${{ inputs.timezone }}
         run: |
           if [ -z "$YT_REFRESH_TOKEN" ]; then
             echo "::warning::No YouTube secrets set, so nothing was uploaded. The clips are in the artifact."
@@ -165,4 +213,6 @@ jobs:
             echo "The secret YT_REFRESH_TOKEN is missing (also needs YT_CLIENT_ID and YT_CLIENT_SECRET). The clips are in the Artifacts below." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          python clipper.py --upload-dir clips --privacy "$PRIVACY"
+          args=(--upload-dir clips --privacy "$PRIVACY")
+          [ "$DAILY" = "true" ] && args+=(--schedule-daily --post-time "$POSTTIME" --tz "$TZ_OFFSET")
+          python clipper.py "${args[@]}"
