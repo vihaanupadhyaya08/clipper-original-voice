@@ -43,10 +43,14 @@ on:
       max_seconds:
         description: "Longest clip in seconds (blank = 50 highlights, 75 cliffhanger, 120 story)"
         default: ""
-      fill_screen:
-        description: "Fill the whole vertical screen (crops the sides) instead of showing the full frame on a blurred background"
-        type: boolean
-        default: false
+      layout:
+        description: "square = 1:1 picture that follows the main characters. full = whole 16:9 frame on a blurred background. fill = crop the sides to fill the screen"
+        type: choice
+        options:
+          - square
+          - full
+          - fill
+        default: square
       max_span_minutes:
         description: "Only join scenes within this many minutes of each other (0 = any distance)"
         default: "0"
@@ -98,7 +102,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install faster-whisper gdown
+          pip install faster-whisper gdown opencv-python-headless scikit-image
 
       - name: Download video
         env:
@@ -161,10 +165,10 @@ jobs:
           GMODEL: ${{ inputs.gemini_model }}
           MAXCLIPS: ${{ inputs.max_clips }}
           MINSCORE: ${{ inputs.min_score }}
-          FILL: ${{ inputs.fill_screen }}
+          LAYOUT: ${{ inputs.layout }}
         run: |
           args=(movie.mp4 --clips "$CLIPS" --max-clips "$MAXCLIPS" --min-score "$MINSCORE" --model "$MODEL" --out-dir clips --gemini-model "$GMODEL" --max-span-min "$SPAN" --style "$STYLE")
-          [ "$FILL" = "true" ] && args+=(--crop)
+          args+=(--layout "$LAYOUT")
           [ -n "$TFROM" ] && args+=(--from "$TFROM")
           [ -n "$TTO" ] && args+=(--to "$TTO")
           [ -n "$MINS" ] && args+=(--min-sec "$MINS")
