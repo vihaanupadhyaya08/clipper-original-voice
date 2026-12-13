@@ -34,7 +34,7 @@ UPLOAD_URL = ("https://www.googleapis.com/upload/youtube/v3/videos"
 
 
 # ------------------------------------------------------------------ safety + music settings
-SAFE = {"on": True}               # family-friendly filter (turn off with --no-safe)
+SAFE = {"on": True, "level": "strict"}   # family-friendly filter: strict, standard or off
 MOODS = ["tense", "dark", "mysterious", "emotional", "sad", "epic", "inspiring", "funny", "upbeat", "calm"]
 MOOD_WORDS = {"tense": ["tense", "suspense", "thriller", "tension"], "dark": ["dark", "horror", "ominous"],
               "mysterious": ["mystery", "mysterious", "eerie"], "emotional": ["emotional", "emotion", "touching"],
@@ -48,17 +48,26 @@ BLOCK_RE = re.compile(
     r"prostitut\w*|fetish\w*|masturbat\w*|blowjob|cocaine|heroin|meth|methamphetamine|marijuana|cannabis|"
     r"weed|overdos\w*|junkie\w*|opioid\w*|fentanyl|lsd|mdma|ecstasy|suicid\w*|kill yourself|self[- ]harm\w*|"
     r"gore|gory)\b", re.I)
-SAFETY_RULES = ("FAMILY-FRIENDLY ONLY. Never use any sentence or moment that involves sexual content, innuendo "
-                "or nudity; drug use, drug dealing or alcohol abuse; graphic violence, gore or torture; suicide or "
-                "self-harm; hate speech, slurs or harassment; or strong profanity. Pick only broadly interesting, "
-                "advertiser-friendly moments: mystery, surprise, drama, humour, emotion, achievement, discovery, "
-                "danger without gore. If a great-looking moment breaks these rules, skip it.")
+SAFETY_STRICT = ("FAMILY-FRIENDLY ONLY. Never use any sentence or moment that involves sexual content, innuendo "
+                 "or nudity; drug use, drug dealing or alcohol abuse; graphic violence, gore or torture; suicide or "
+                 "self-harm; hate speech, slurs or harassment; or strong profanity. Pick only broadly interesting, "
+                 "advertiser-friendly moments: mystery, surprise, drama, humour, emotion, achievement, discovery, "
+                 "danger without gore. If a great-looking moment breaks these rules, skip it.")
+SAFETY_STANDARD = ("FAMILY-FRIENDLY ONLY (standard level). Never use any sentence or moment that involves sexual "
+                   "content, innuendo or nudity; drug use or dealing; graphic gore or torture shown in detail; "
+                   "suicide or self-harm; or hate speech, slurs or harassment. Non-graphic violence, crime, danger "
+                   "and dark themes in a story are acceptable. If a great-looking moment breaks these rules, skip it.")
+UNSAFE_TOPICS = {"strict": "sexual content, drugs or drug use, graphic violence or gore, self-harm or suicide, or hate and harassment",
+                 "standard": "sexual content, drugs or drug use, graphic gore, self-harm or suicide, or hate and harassment"}
+UNSAFE_CLIP = {"strict": "sexual content or innuendo, nudity, drug use or promotion, graphic violence or gore, self-harm or suicide, hate or harassment, or strong profanity",
+               "standard": "sexual content or innuendo, nudity, drug use or promotion, graphic gore or torture, self-harm or suicide, or hate or harassment"}
 
 
 def mood_rule():
     text = ("Choose one \"mood\" for the background music that fits the clip's scenes. It must be exactly one of: "
             + ", ".join(MOODS) + ".")
-    return text + ("\n\n" + SAFETY_RULES if SAFE["on"] else "")
+    rules = SAFETY_STANDARD if SAFE["level"] == "standard" else SAFETY_STRICT
+    return text + ("\n\n" + rules if SAFE["on"] else "")
 
 
 def norm_mood(value):
@@ -250,7 +259,9 @@ def ask_gemini(prompt, model_name, fatal=True):
             order.append(m)
     err = None
     for m in order:
-        for attempt in range(2):
+        attempt, tries = 0, 2
+        while attempt < tries:
+            attempt += 1
             try:
                 r = http_json(GEMINI_URL.format(model=m), data=body,
                               headers={"x-goog-api-key": key})
@@ -263,10 +274,15 @@ def ask_gemini(prompt, model_name, fatal=True):
             except Exception as e:
                 err = e
                 msg = str(e)
-                log(f"Gemini ({m}) attempt {attempt + 1} failed: {msg[:200]}")
+                log(f"Gemini ({m}) attempt {attempt} failed: {msg[:200]}")
                 if "HTTP 404" in msg or "NOT_FOUND" in msg:
                     break                      # model retired: try the next one
-                time.sleep(20 if "429" in msg else 3)
+                busy = any(x in msg for x in ("HTTP 503", "UNAVAILABLE", "HTTP 429", "HTTP 500"))
+                if busy:                       # overloaded: wait and try this model again before downgrading
+                    tries = 5
+                    time.sleep(min(15 * attempt, 60))
+                else:
+                    time.sleep(3)
     if fatal:
         sys.exit(f"Gemini failed on every model: {err}")
     return None
@@ -281,7 +297,7 @@ List the key story beats in order (about 15-30 for a feature film). For each bea
 Also give "premise": one sentence describing the whole story.
 Also judge the video as a whole for a general audience:
 - "interest": 1-10, how interesting and engaging the topic is for a broad audience.
-- "safety": {{"ok": true or false, "why": "short reason"}}. ok is false ONLY if the video is MAINLY about sexual content, drugs or drug use, graphic violence or gore, self-harm or suicide, or hate and harassment. A few passing mentions do not make it unsafe.
+- "safety": {{"ok": true or false, "why": "short reason"}}. ok is false ONLY if the video is MAINLY about {UNSAFE_TOPICS[SAFE["level"] if SAFE["level"] in UNSAFE_TOPICS else "strict"]}. A few passing mentions do not make it unsafe.
 
 Return ONLY JSON: {{"premise": "...", "interest": 7, "safety": {{"ok": true, "why": ""}}, "beats": [...]}}
 
@@ -517,10 +533,10 @@ Score every clip from 1 to 10 on:
 Be harsh. Most clips deserve 4-7. Only truly gripping ones deserve 9-10.
 
 {fix}
-{("Also set " + chr(34) + "safe" + chr(34) + ": false for any clip containing sexual content or innuendo, nudity, drug use or promotion, graphic violence or gore, self-harm or suicide, hate or harassment, or strong profanity; otherwise true.") if SAFE["on"] else ""}
+{("Also list in " + chr(34) + "unsafe_ids" + chr(34) + " the ids of any sentences that contain " + UNSAFE_CLIP[SAFE["level"] if SAFE["level"] in UNSAFE_CLIP else "strict"] + " (only the sentences that break this; an empty list if none). Add a short " + chr(34) + "why_unsafe" + chr(34) + " when the list is not empty. Those moments are cut out and the rest of the clip is kept.") if SAFE["on"] else ""}
 
 Return ONLY a JSON array with one item per clip:
-[{{"index": 0, {keys}, "safe": true, "ids": [ids to keep, in play order], "hook_text": "optional better teaser"}}]
+[{{"index": 0, {keys}, "unsafe_ids": [], "why_unsafe": "", "ids": [ids to keep, in play order], "hook_text": "optional better teaser"}}]
 
 {chr(10).join(blocks)}"""
     res = ask_gemini(prompt, model, fatal=False)
@@ -529,7 +545,6 @@ Return ONLY a JSON array with one item per clip:
     for r in res:
         try:
             p = picks[int(r["index"])]
-            p["unsafe"] = SAFE["on"] and r.get("safe") is False
             hook, pace, sense = float(r["hook"]), float(r["pace"]), float(r["sense"])
             mid = float(r[mid_key])
             score = w[0] * hook + w[1] * mid + w[2] * pace + w[3] * sense
@@ -546,6 +561,20 @@ Return ONLY a JSON array with one item per clip:
                     p["ids"] = new
             if str(r.get("hook_text") or "").strip():
                 p["hook_text"] = str(r["hook_text"]).strip()
+            if SAFE["on"]:
+                bad = set(valid_ids(r.get("unsafe_ids"), units)) & set(p["ids"])
+                why = str(r.get("why_unsafe") or "")[:100]
+                if bad:                                # cut the risky moments, keep the clip
+                    drop = set(bad)
+                    for g in p.get("groups", []):
+                        if set(g) & bad:
+                            drop |= set(g)
+                    p["ids"] = [i for i in p["ids"] if i not in drop]
+                    p["cold"] = [i for i in p.get("cold", []) if i not in drop]
+                    p["trimmed"] = why or "risky moment"
+                    log(f"  Cut {len(drop)} risky sentence(s) from '{p.get('title', '')}' ({why or 'review'}); clip kept")
+                elif r.get("safe") is False:           # flagged but nothing specific: keep it, warn
+                    p["warn"] = why or "the critic had doubts about the content"
         except (KeyError, ValueError, IndexError, TypeError):
             continue
     return picks
@@ -567,7 +596,16 @@ def make_runs(ids, units, duration):
     return runs
 
 
+SKIPS = []                        # why candidates were rejected (for a clear error message)
+
+
+def skip(kind, title, why):
+    SKIPS.append(kind)
+    log(f"Skipping '{title}': {why}")
+
+
 def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlights", min_score=None):
+    SKIPS.clear()
     plans, used = [], set()
     for p in sorted(picks, key=lambda p: -float(p.get("score", 5))):
         ids = valid_ids(p.get("ids"), units)
@@ -577,28 +615,29 @@ def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlig
         total = sum(r["end"] - r["start"] for r in runs)
         title = str(p.get("title", "clip"))[:80]
         if p.get("unsafe"):
-            log(f"Skipping '{title}': the critic marked it not family-friendly")
+            skip("unsafe", title, "marked not family-friendly" + (f" ({p['unsafe_reason']})" if p.get("unsafe_reason") else ""))
             continue
         if min_score is not None and p.get("score") is not None and float(p["score"]) < min_score:
-            log(f"Skipping '{title}': score {p['score']} is below {min_score:g}")
+            skip("score", title, f"score {p['score']} is below {min_score:g}")
             continue
         low = {"story": 0.85, "highlights": 0.75}.get(style, 0.6)
         if not (lo * low <= total <= hi * 1.2):
-            log(f"Skipping '{title}': {total:.0f}s is outside {lo}-{hi}s")
+            skip("length", title, f"{total:.0f}s is outside {lo}-{hi}s")
             continue
         span = max(units[i]["start"] for i in ids) - min(units[i]["start"] for i in ids)
         if max_span_min > 0 and span > max_span_min * 60:
-            log(f"Skipping '{title}': scenes are {span / 60:.0f} min apart (limit {max_span_min:g})")
+            skip("span", title, f"scenes are {span / 60:.0f} min apart (limit {max_span_min:g})")
             continue
         if len(set(ids) & used) > (0.6 if style == "story" else 0.3) * len(ids):
-            log(f"Skipping '{title}': overlaps a better clip")
+            skip("overlap", title, "overlaps a better clip")
             continue
         used |= set(ids)
         tags = [str(t).lstrip("#") for t in (p.get("hashtags") or []) if str(t).strip()]
         plans.append({"title": title, "hook_text": str(p.get("hook_text") or title),
                       "description": str(p.get("description", "")), "hashtags": tags,
                       "ending": str(p.get("ending") or p.get("cliffhanger") or ""),
-                      "mood": norm_mood(p.get("mood")), "score": p.get("score"), "runs": runs, "duration": total})
+                      "mood": norm_mood(p.get("mood")), "warn": p.get("warn") or "", "trimmed": p.get("trimmed") or "",
+                      "score": p.get("score"), "runs": runs, "duration": total})
         if len(plans) == n:
             break
     return plans
@@ -1281,7 +1320,10 @@ def main():
                     help="folder with your music (any sub-folders). A track is chosen per clip by mood")
     ap.add_argument("--find-music", action="store_true",
                     help="when the library has nothing, look for free human-made music online (CC0 / CC BY)")
-    ap.add_argument("--no-safe", action="store_true", help="turn off the family-friendly filter")
+    ap.add_argument("--safety", default="standard", choices=["strict", "standard", "off"],
+                    help="strict = no sex, drugs, gore, self-harm, hate, strong profanity; standard (default) = also "
+                         "allows non-graphic violence and crime/dark themes; off = no filter")
+    ap.add_argument("--no-safe", action="store_true", help="same as --safety off")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
     ap.add_argument("--music-volume", type=float, default=0.4, help="music loudness relative to speech: 0.2 faint, 0.4 clear, 0.8 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
@@ -1309,7 +1351,8 @@ def main():
     src = Path(a.video).resolve()
     if not src.exists():
         sys.exit(f"File not found: {src}")
-    SAFE["on"] = not a.no_safe
+    SAFE["level"] = "off" if a.no_safe else a.safety
+    SAFE["on"] = SAFE["level"] != "off"
     if a.music and not Path(a.music).exists():
         sys.exit(f"Music file not found: {a.music}")
     if a.music and not has_audio(a.music):
@@ -1323,7 +1366,7 @@ def main():
     else:
         note = "NONE. Put audio files in the repo (folders named tense, epic, emotional... work best)"
     log(f"Music: {note}")
-    log("Family-friendly filter: " + ("on" if SAFE["on"] else "OFF"))
+    log(f"Family-friendly filter: {SAFE['level']}")
     summary(f"- Music: {note}")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1369,8 +1412,23 @@ def main():
                            a.max_span_min, a.style, a.min_score if auto else None)
         if plans:
             break
+        if SKIPS and all(k == "unsafe" for k in SKIPS):
+            break                                  # lowering the bar cannot fix this
     if not plans:
-        sys.exit("No usable clips. Try again or change --min-sec/--max-sec.")
+        n_unsafe = SKIPS.count("unsafe")
+        if SKIPS and n_unsafe == len(SKIPS):
+            msg = (f"All {len(SKIPS)} candidate clips were rejected as not family-friendly (safety: {SAFE['level']}). "
+                   "This video's content is too mature for that setting. Try another video, or set safety to "
+                   "'standard' (allows non-graphic violence and crime themes) if that suits your channel.")
+        elif SKIPS:
+            kinds = {k: SKIPS.count(k) for k in set(SKIPS)}
+            msg = ("No usable clips. Rejected: " + ", ".join(f"{v} for {k}" for k, v in kinds.items())
+                   + ". Try a lower min_score, different min/max seconds, or a longer part of the video.")
+        else:
+            msg = "No usable clips. Gemini returned nothing usable; try again."
+        log(msg)
+        summary("### No clips made\n" + msg)
+        sys.exit(msg)
     if auto:
         log(f"Auto mode: {len(plans)} clips are good enough to post.")
     elif len(plans) < n_clips:
@@ -1388,12 +1446,15 @@ def main():
                          "description": plan["description"], "hashtags": plan["hashtags"],
                          "ending": plan["ending"], "mood": plan["mood"],
                          "music": Path(track).name if track else "", "music_credit": credit,
+                         "check_before_posting": plan["warn"],
                          "duration": round(plan["duration"], 1)})
     (out_dir / "clips.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Done. {len(manifest)} clips in {out_dir}/")
     summary("### Clips made\n" + "\n".join(
-        f"- {m['title']} ({m['duration']:.0f}s, mood {m['mood']}, music: {m['music'] or 'none'})" for m in manifest))
+        f"- {m['title']} ({m['duration']:.0f}s, mood {m['mood']}, music: {m['music'] or 'none'})"
+        + (f"  **CHECK BEFORE POSTING: {m['check_before_posting']}**" if m["check_before_posting"] else "")
+        for m in manifest))
     if a.upload:
         upload_all(out_dir, a.privacy, a.interval_hours, daily)
 
