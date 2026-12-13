@@ -55,7 +55,15 @@ on:
         description: "Only join scenes within this many minutes of each other (0 = any distance)"
         default: "0"
       use_music:
-        description: "Use the music file saved in the repo (an audio file in the main folder or a music folder)"
+        description: "Add background music from the music saved in your repo (folders named tense, epic, emotional... are matched to each clip's mood)"
+        type: boolean
+        default: true
+      find_music:
+        description: "If your repo has no music for a clip's mood, look for free human-made music online (credit is added to the description)"
+        type: boolean
+        default: true
+      family_safe:
+        description: "Skip sexual, drug, gore, self-harm and hate content (videos mainly about it are not used at all)"
         type: boolean
         default: true
       music_url:
@@ -158,6 +166,8 @@ jobs:
           TTO: ${{ inputs.time_to }}
           MVOL: ${{ inputs.music_volume }}
           USE_MUSIC: ${{ inputs.use_music }}
+          FINDMUSIC: ${{ inputs.find_music }}
+          SAFEMODE: ${{ inputs.family_safe }}
           SPAN: ${{ inputs.max_span_minutes }}
           STYLE: ${{ inputs.style }}
           MINS: ${{ inputs.min_seconds }}
@@ -173,25 +183,15 @@ jobs:
           [ -n "$TTO" ] && args+=(--to "$TTO")
           [ -n "$MINS" ] && args+=(--min-sec "$MINS")
           [ -n "$MAXS" ] && args+=(--max-sec "$MAXS")
-          MUSIC=""
           if [ "$USE_MUSIC" = "true" ]; then
             if [ -f music_link.mp3 ]; then
-              MUSIC=music_link.mp3          # one-off link wins
-            else                            # otherwise any audio file saved in the repo (up to 3 folders deep)
-              MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.aac' -o -iname '*.flac' -o -iname '*.opus' \) -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
-              if [ -z "$MUSIC" ]; then      # no audio file: a downloaded music VIDEO also works (its sound is used)
-                MUSIC=$(find . -maxdepth 3 -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.mov' \) -not -name 'movie.mp4' -not -path './.git/*' -not -path './clips/*' | sort | head -n1)
-              fi
-              MUSIC="${MUSIC#./}"
+              args+=(--music music_link.mp3 --music-volume "$MVOL")   # one-off link: same track on every clip
+            else                                                       # your music in the repo, picked per clip by mood
+              args+=(--music-library . --music-volume "$MVOL")
+              if [ "$FINDMUSIC" = "true" ]; then args+=(--find-music); fi
             fi
           fi
-          if [ -n "$MUSIC" ]; then
-            echo "Using music: $MUSIC"
-            args+=(--music "$MUSIC" --music-volume "$MVOL")
-          else
-            echo "::warning::No music file found. Upload one audio file (mp3, m4a, wav...) to the repo."
-            echo "Files in the repo:"; find . -maxdepth 2 -not -path './.git*' | head -n 40
-          fi
+          if [ "$SAFEMODE" = "false" ]; then args+=(--no-safe); fi
           python clipper.py "${args[@]}"
 
       - name: Save clips
