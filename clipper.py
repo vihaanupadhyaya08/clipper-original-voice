@@ -33,6 +33,44 @@ UPLOAD_URL = ("https://www.googleapis.com/upload/youtube/v3/videos"
               "?uploadType=resumable&part=snippet,status")
 
 
+# ------------------------------------------------------------------ safety + music settings
+SAFE = {"on": True}               # family-friendly filter (turn off with --no-safe)
+MOODS = ["tense", "dark", "mysterious", "emotional", "sad", "epic", "inspiring", "funny", "upbeat", "calm"]
+MOOD_WORDS = {"tense": ["tense", "suspense", "thriller", "tension"], "dark": ["dark", "horror", "ominous"],
+              "mysterious": ["mystery", "mysterious", "eerie"], "emotional": ["emotional", "emotion", "touching"],
+              "sad": ["sad", "melancholy", "sorrow"], "epic": ["epic", "cinematic", "heroic", "trailer"],
+              "inspiring": ["inspiring", "uplifting", "hopeful", "motivational"],
+              "funny": ["funny", "comedy", "quirky", "playful"], "upbeat": ["upbeat", "happy", "energetic"],
+              "calm": ["calm", "ambient", "chill", "relaxing"]}
+# words that are never used on screen, whatever the AI says (a backstop for the AI's own judgement)
+BLOCK_RE = re.compile(
+    r"\b(sex\w*|porn\w*|nude|nudity|naked|erotic\w*|orgasm\w*|rape\w*|rapist\w*|molest\w*|incest\w*|"
+    r"prostitut\w*|fetish\w*|masturbat\w*|blowjob|cocaine|heroin|meth|methamphetamine|marijuana|cannabis|"
+    r"weed|overdos\w*|junkie\w*|opioid\w*|fentanyl|lsd|mdma|ecstasy|suicid\w*|kill yourself|self[- ]harm\w*|"
+    r"gore|gory)\b", re.I)
+SAFETY_RULES = ("FAMILY-FRIENDLY ONLY. Never use any sentence or moment that involves sexual content, innuendo "
+                "or nudity; drug use, drug dealing or alcohol abuse; graphic violence, gore or torture; suicide or "
+                "self-harm; hate speech, slurs or harassment; or strong profanity. Pick only broadly interesting, "
+                "advertiser-friendly moments: mystery, surprise, drama, humour, emotion, achievement, discovery, "
+                "danger without gore. If a great-looking moment breaks these rules, skip it.")
+
+
+def mood_rule():
+    text = ("Choose one \"mood\" for the background music that fits the clip's scenes. It must be exactly one of: "
+            + ", ".join(MOODS) + ".")
+    return text + ("\n\n" + SAFETY_RULES if SAFE["on"] else "")
+
+
+def norm_mood(value):
+    m = str(value or "").strip().lower()
+    if m in MOODS:
+        return m
+    for mood, words in MOOD_WORDS.items():
+        if m in words:
+            return mood
+    return "tense"
+
+
 def log(*a):
     print(*a, flush=True)
 
@@ -168,6 +206,8 @@ def make_units(words, max_words=16, gap=0.7):
             units.append({"id": len(units), "start": cur[0][1], "end": cur[-1][2],
                           "text": " ".join(x[0] for x in cur), "words": cur})
             cur = []
+    for u in units:
+        u["flag"] = bool(BLOCK_RE.search(u["text"]))
     return units
 
 
@@ -179,8 +219,9 @@ def fmt_time(s):
 
 
 def transcript_text(units):
-    return "\n".join(f"[{u['id']}] ({fmt_time(u['start'])}, {u['end'] - u['start']:.1f}s) {u['text']}"
-                     for u in units)
+    return "\n".join(
+        f"[{u['id']}] ({fmt_time(u['start'])}, {u['end'] - u['start']:.1f}s) "
+        + ("[sensitive line, never use]" if SAFE["on"] and u.get("flag") else u["text"]) for u in units)
 
 
 def parse_json(text):
@@ -232,24 +273,37 @@ def ask_gemini(prompt, model_name, fatal=True):
 
 
 def analyse_story(units, model):
-    """Pass 1: understand the whole story so scenes can be connected sensibly."""
+    """Pass 1: understand the whole story. Returns (outline text, info about topic safety and interest)."""
     prompt = f"""You are a story analyst. Below is the transcript of a movie, series or video, one spoken sentence per line: [id] (time, duration) text.
 
 List the key story beats in order (about 15-30 for a feature film). For each beat give:
 {{"first_id": int, "last_id": int, "summary": "what happens, naming who is involved", "tension": 1-10, "kind": "setup|conflict|threat|twist|reveal|emotional|funny|cliffhanger"}}
 Also give "premise": one sentence describing the whole story.
+Also judge the video as a whole for a general audience:
+- "interest": 1-10, how interesting and engaging the topic is for a broad audience.
+- "safety": {{"ok": true or false, "why": "short reason"}}. ok is false ONLY if the video is MAINLY about sexual content, drugs or drug use, graphic violence or gore, self-harm or suicide, or hate and harassment. A few passing mentions do not make it unsafe.
 
-Return ONLY JSON: {{"premise": "...", "beats": [...]}}
+Return ONLY JSON: {{"premise": "...", "interest": 7, "safety": {{"ok": true, "why": ""}}, "beats": [...]}}
 
 TRANSCRIPT:
 {transcript_text(units)}"""
     res = ask_gemini(prompt, model, fatal=False)
+    info = {"ok": True, "why": "", "interest": None}
+    if isinstance(res, dict):
+        sf = res.get("safety")
+        if isinstance(sf, dict):
+            info["ok"] = sf.get("ok") is not False
+            info["why"] = str(sf.get("why") or "")
+        try:
+            info["interest"] = float(res.get("interest"))
+        except (TypeError, ValueError):
+            pass
     if isinstance(res, dict) and res.get("beats"):
         beats = "\n".join(
             f"- ids {b.get('first_id')}-{b.get('last_id')} [{b.get('kind')}, tension {b.get('tension')}]: {b.get('summary')}"
             for b in res["beats"] if isinstance(b, dict))
-        return f"Premise: {res.get('premise', '')}\n{beats}"
-    return "(no story outline available)"
+        return f"Premise: {res.get('premise', '')}\n{beats}", info
+    return "(no story outline available)", info
 
 
 def compose_cliffhanger(units, outline, n, lo, hi, model, max_span_min=0):
@@ -278,8 +332,10 @@ Rules:
 - Avoid credits, filler, greetings, exposition dumps and any line that deflates the tension.{span_rule}
 - Each clip must make sense on its own, with a hook, rising tension and a hanging end.
 
+{mood_rule()}
+
 Return ONLY a JSON array:
-[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap, e.g. HE LIED TO EVERYONE", "description": "one or two sentences that tease without spoiling", "hashtags": ["..."], "ids": [80, 81, 12, 13, 14, 45, 46, 47], "cliffhanger": "the unanswered question the clip ends on"}}]
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap, e.g. HE LIED TO EVERYONE", "description": "one or two sentences that tease without spoiling", "hashtags": ["..."], "mood": "tense", "ids": [80, 81, 12, 13, 14, 45, 46, 47], "cliffhanger": "the unanswered question the clip ends on"}}]
 Write title, hook_text and description in the language of the dialogue.
 
 TRANSCRIPT:
@@ -313,8 +369,10 @@ Rules:
 - Make sure the viewer always knows who is who (include the line that names or introduces each key person).
 - If you make more than one clip, each takes a different angle (a different character's arc, a different conflict, or a different selection of the best scenes) but each is still a complete story from beginning to end.
 
+{mood_rule()}
+
 Return ONLY a JSON array:
-[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap", "description": "one or two sentences that tease the story", "hashtags": ["..."], "cold_open_ids": [210], "ids": [3, 4, 9, 12, 40, 41, 77, 78, 150, 151, 198, 199], "ending": "how the story ends, in one sentence"}}]
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-7 word ALL CAPS on-screen teaser that creates a curiosity gap", "description": "one or two sentences that tease the story", "hashtags": ["..."], "mood": "tense", "cold_open_ids": [210], "ids": [3, 4, 9, 12, 40, 41, 77, 78, 150, 151, 198, 199], "ending": "how the story ends, in one sentence"}}]
 Write title, hook_text, description and ending in the language of the dialogue.
 
 TRANSCRIPT:
@@ -352,8 +410,10 @@ Rules:
 - No intro, no recap, no context scenes.
 - Use only ids from the transcript. Never invent ids. Different edits use different moments.
 
+{mood_rule()}
+
 Return ONLY a JSON array:
-[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-6 word ALL CAPS on-screen teaser", "description": "one or two sentences that tease", "hashtags": ["..."], "moments": [{{"ids": [120, 121], "intensity": 9, "why": "confession that changes everything"}}, {{"ids": [33, 34, 35], "intensity": 8, "why": "perfect comeback"}}]}}]
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-6 word ALL CAPS on-screen teaser", "description": "one or two sentences that tease", "hashtags": ["..."], "mood": "tense", "moments": [{{"ids": [120, 121], "intensity": 9, "why": "confession that changes everything"}}, {{"ids": [33, 34, 35], "intensity": 8, "why": "perfect comeback"}}]}}]
 Write title, hook_text and description in the language of the dialogue.
 
 TRANSCRIPT:
@@ -457,9 +517,10 @@ Score every clip from 1 to 10 on:
 Be harsh. Most clips deserve 4-7. Only truly gripping ones deserve 9-10.
 
 {fix}
+{("Also set " + chr(34) + "safe" + chr(34) + ": false for any clip containing sexual content or innuendo, nudity, drug use or promotion, graphic violence or gore, self-harm or suicide, hate or harassment, or strong profanity; otherwise true.") if SAFE["on"] else ""}
 
 Return ONLY a JSON array with one item per clip:
-[{{"index": 0, {keys}, "ids": [ids to keep, in play order], "hook_text": "optional better teaser"}}]
+[{{"index": 0, {keys}, "safe": true, "ids": [ids to keep, in play order], "hook_text": "optional better teaser"}}]
 
 {chr(10).join(blocks)}"""
     res = ask_gemini(prompt, model, fatal=False)
@@ -468,6 +529,7 @@ Return ONLY a JSON array with one item per clip:
     for r in res:
         try:
             p = picks[int(r["index"])]
+            p["unsafe"] = SAFE["on"] and r.get("safe") is False
             hook, pace, sense = float(r["hook"]), float(r["pace"]), float(r["sense"])
             mid = float(r[mid_key])
             score = w[0] * hook + w[1] * mid + w[2] * pace + w[3] * sense
@@ -514,6 +576,9 @@ def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlig
         runs = make_runs(ids, units, duration)
         total = sum(r["end"] - r["start"] for r in runs)
         title = str(p.get("title", "clip"))[:80]
+        if p.get("unsafe"):
+            log(f"Skipping '{title}': the critic marked it not family-friendly")
+            continue
         if min_score is not None and p.get("score") is not None and float(p["score"]) < min_score:
             log(f"Skipping '{title}': score {p['score']} is below {min_score:g}")
             continue
@@ -533,7 +598,7 @@ def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlig
         plans.append({"title": title, "hook_text": str(p.get("hook_text") or title),
                       "description": str(p.get("description", "")), "hashtags": tags,
                       "ending": str(p.get("ending") or p.get("cliffhanger") or ""),
-                      "score": p.get("score"), "runs": runs, "duration": total})
+                      "mood": norm_mood(p.get("mood")), "score": p.get("score"), "runs": runs, "duration": total})
         if len(plans) == n:
             break
     return plans
@@ -859,6 +924,173 @@ def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, layo
         subprocess.run(cmd, cwd=tmp, check=True)
 
 
+# ------------------------------------------------------------------- music that fits the scene
+AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".opus"}
+VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov"}
+OPENVERSE_URL = "https://api.openverse.org/v1/audio/"
+MOOD_QUERY = {"tense": "tense suspense cinematic", "dark": "dark cinematic ambient",
+              "mysterious": "mysterious ambient", "emotional": "emotional piano cinematic",
+              "sad": "sad piano melancholy", "epic": "epic cinematic orchestral",
+              "inspiring": "inspiring uplifting cinematic", "funny": "funny quirky playful",
+              "upbeat": "upbeat energetic", "calm": "calm ambient relaxing"}
+AI_MARKERS = ("suno", "udio", "aiva", "ai generated", "ai-generated", "ai music", "generated by ai",
+              "soundraw", "mubert", "musicgen", "stable audio", "text to music")
+
+
+def scan_music(root):
+    """Audio files saved in the repo. Folder names and file names can hint at a mood."""
+    root = Path(root).resolve()
+    files, videos = [], []
+    for f in root.rglob("*"):
+        try:
+            rel = f.relative_to(root)
+        except ValueError:
+            continue
+        if not f.is_file() or rel.parts[0] in (".git", ".github", "clips") or len(rel.parts) > 4:
+            continue
+        item = {"path": f, "folders": {x.lower() for x in rel.parts[:-1]},
+                "tags": " ".join(x.lower() for x in rel.parts)}
+        if f.suffix.lower() in AUDIO_EXT and f.name != "music_link.mp3":
+            files.append(item)
+        elif f.suffix.lower() in VIDEO_EXT and f.name.lower() != "movie.mp4":
+            videos.append(item)           # e.g. a downloaded music video: its sound is used
+    return sorted(files or videos, key=lambda x: str(x["path"]))
+
+
+RELATED = {"tense": ["dark", "mysterious", "epic"], "dark": ["tense", "mysterious"],
+           "mysterious": ["dark", "tense", "calm"], "emotional": ["sad", "inspiring", "calm"],
+           "sad": ["emotional", "calm"], "epic": ["inspiring", "tense"], "inspiring": ["epic", "emotional", "upbeat"],
+           "funny": ["upbeat"], "upbeat": ["funny", "inspiring"], "calm": ["emotional", "mysterious"]}
+
+
+def _matches(library, mood):
+    words = MOOD_WORDS.get(mood, [mood])
+    exact = [x for x in library if mood in x["folders"]]
+    return exact or [x for x in library if any(w in x["tags"] for w in words)]
+
+
+def pick_library_track(library, mood, used, related=False):
+    """A track for this mood. A library with no mood folders/names is 'unsorted': any track is fine.
+    With related=True a similar mood is accepted when there is no exact match."""
+    pool = _matches(library, mood)
+    if not pool and related:
+        for m in RELATED.get(mood, []):
+            pool = _matches(library, m)
+            if pool:
+                break
+    if not pool:
+        every_word = [w for ws in MOOD_WORDS.values() for w in ws]
+        sorted_lib = any((x["folders"] & set(MOODS)) or any(w in x["tags"] for w in every_word) for x in library)
+        pool = [] if sorted_lib else library
+    fresh = [x for x in pool if str(x["path"]) not in used]
+    return (fresh or pool)[0]["path"] if pool else None
+
+
+def download_file(url, dest, max_mb=40):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 subtitle-clipper"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+        size = 0
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_mb * 1_000_000:
+                raise RuntimeError("file too large")
+            f.write(chunk)
+
+
+def find_openverse_track(mood, min_seconds, used):
+    """Look for human-made, commercially usable music (CC0 / public domain / CC BY) that fits the mood.
+    Returns (path, credit) or None."""
+    cache = Path.home() / ".cache" / "subtitle-clipper" / "music" / mood
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        params = {"q": MOOD_QUERY.get(mood, mood), "category": "music", "extension": "mp3",
+                  "license_type": "commercial,modification", "mature": "false", "page_size": "20"}
+        res = http_json(OPENVERSE_URL + "?" + urllib.parse.urlencode(params),
+                        headers={"User-Agent": "subtitle-clipper"}, timeout=40).get("results") or []
+    except Exception as e:
+        log(f"  (Openverse search failed: {str(e)[:100]})")
+        return None
+    tried = 0
+    for r in res:
+        lic = str(r.get("license", "")).lower()
+        if lic not in ("cc0", "pdm", "by") or not r.get("url") or not r.get("id"):
+            continue
+        dur = (r.get("duration") or 0) / 1000
+        if dur and dur < min_seconds + 2:
+            continue
+        creator = r.get("creator")
+        creator = creator.get("name") if isinstance(creator, dict) else creator
+        tags = [t.get("name", "") if isinstance(t, dict) else str(t) for t in (r.get("tags") or [])]
+        meta = " ".join([str(r.get("title", "")), str(creator or ""), " ".join(tags)]).lower()
+        if any(m in meta for m in AI_MARKERS) or "ai" in [t.lower() for t in tags]:
+            continue                                  # keep AI-generated music out
+        dest = cache / f"{r['id']}.mp3"
+        if str(dest) in used:
+            continue
+        tried += 1
+        if tried > 6:
+            break
+        try:
+            if not dest.exists():
+                download_file(r["url"], dest)
+            if not has_audio(dest):
+                dest.unlink(missing_ok=True)
+                continue
+        except Exception as e:
+            log(f"  (could not download '{str(r.get('title'))[:40]}': {str(e)[:60]})")
+            dest.unlink(missing_ok=True)
+            continue
+        title = r.get("title") or "track"
+        if lic == "by":
+            credit = r.get("attribution") or (f"\"{title}\" by {creator} is licensed under CC BY "
+                                               f"{r.get('license_version', '')} {r.get('foreign_landing_url', '')}").strip()
+        else:
+            credit = f"\"{title}\" by {creator} (public domain / CC0)"
+        return str(dest), credit
+    return None
+
+
+def choose_music(plan, a, library, used):
+    """-> (file or None, credit). Order: one file given with --music, your own library by mood,
+    a free online search, then a similar mood from your library."""
+    mood = plan["mood"]
+    if a.music:
+        return a.music, ""
+    f = pick_library_track(library, mood, used) if library else None
+    if f:
+        used.add(str(f))
+        log(f"  Music (mood {mood}): {f.name}")
+        return str(f), ""
+    if a.find_music:
+        got = find_openverse_track(mood, plan["duration"], used)
+        if got:
+            used.add(got[0])
+            log(f"  Music (mood {mood}), found online: {got[1][:90]}")
+            return got
+    f = pick_library_track(library, mood, used, related=True) if library else None
+    if f:
+        used.add(str(f))
+        log(f"  Music (mood {mood}): no exact match, using a similar one: {f.name}")
+        return str(f), ""
+    log(f"  Music (mood {mood}): none available")
+    return None, ""
+
+
+def strip_flagged(p, units):
+    """Remove every sensitive sentence (and whole moments that contain one) from a candidate."""
+    bad = {u["id"] for u in units if u.get("flag")}
+    if not bad:
+        return
+    if p.get("moments"):
+        p["moments"] = [m for m in p["moments"] if not (set(valid_ids(m.get("ids"), units)) & bad)]
+    for key in ("ids", "cold_open_ids"):
+        if p.get(key):
+            p[key] = [i for i in p[key] if i not in bad]
+
+
 def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "clip"
 
@@ -987,7 +1219,8 @@ def upload_all(out_dir, privacy, interval_hours, daily=None):
         elif interval_hours > 0:
             when = (now + timedelta(hours=interval_hours * (i + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
             label = f"scheduled for {when} UTC"
-        desc = (c["description"] + "\n\n" + " ".join("#" + t for t in c["hashtags"]) + " #Shorts").strip()
+        desc = (c["description"] + "\n\n" + " ".join("#" + t for t in c["hashtags"]) + " #Shorts"
+                + (f"\n\nMusic: {c['music_credit']}" if c.get("music_credit") else "")).strip()
         log(f"Uploading {c['file']} ({label}) ...")
         try:
             vid = upload_video(out_dir / c["file"], c["title"], desc, c["hashtags"],
@@ -1044,6 +1277,11 @@ def main():
                     help="square = 1:1 picture that follows the main characters; full = whole 16:9 frame on "
                          "a blurred background; fill = crop the sides to fill the screen")
     ap.add_argument("--crop", action="store_true", help="same as --layout fill")
+    ap.add_argument("--music-library", default=None, metavar="DIR",
+                    help="folder with your music (any sub-folders). A track is chosen per clip by mood")
+    ap.add_argument("--find-music", action="store_true",
+                    help="when the library has nothing, look for free human-made music online (CC0 / CC BY)")
+    ap.add_argument("--no-safe", action="store_true", help="turn off the family-friendly filter")
     ap.add_argument("--music", default=None, help="background music file (mp3/m4a/wav), looped and ducked under speech")
     ap.add_argument("--music-volume", type=float, default=0.4, help="music loudness relative to speech: 0.2 faint, 0.4 clear, 0.8 loud")
     ap.add_argument("--upload", action="store_true", help="upload clips to YouTube when done")
@@ -1071,13 +1309,22 @@ def main():
     src = Path(a.video).resolve()
     if not src.exists():
         sys.exit(f"File not found: {src}")
+    SAFE["on"] = not a.no_safe
     if a.music and not Path(a.music).exists():
         sys.exit(f"Music file not found: {a.music}")
     if a.music and not has_audio(a.music):
         sys.exit(f"The music file has no audio stream ffmpeg can read: {a.music}")
-    log(f"Music: {a.music} (volume {a.music_volume:g})" if a.music else "Music: none")
-    summary(f"- Music: {a.music} at volume {a.music_volume:g}" if a.music else
-            "- Music: NONE (put an audio file in the repo's main folder)")
+    library = scan_music(a.music_library) if (a.music_library and not a.music) else []
+    if a.music:
+        note = f"one file for every clip: {a.music} (volume {a.music_volume:g})"
+    elif library or a.find_music:
+        note = (f"{len(library)} track(s) in your library, chosen per clip by mood"
+                + (", plus a free online search when none fits" if a.find_music else "") + f" (volume {a.music_volume:g})")
+    else:
+        note = "NONE. Put audio files in the repo (folders named tense, epic, emotional... work best)"
+    log(f"Music: {note}")
+    log("Family-friendly filter: " + ("on" if SAFE["on"] else "OFF"))
+    summary(f"- Music: {note}")
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1088,7 +1335,14 @@ def main():
     log(f"{len(units)} sentences.")
 
     log("1/3 Reading the whole story...")
-    outline = analyse_story(units, a.gemini_model)
+    outline, info = analyse_story(units, a.gemini_model)
+    if info.get("interest") is not None:
+        log(f"  Topic interest for a general audience: {info['interest']:g}/10")
+    if SAFE["on"] and info["ok"] is False:
+        msg = f"Skipped: this video is mainly about content that is not family-friendly ({info['why'] or 'see transcript'})."
+        log(msg)
+        summary("### Video skipped\n" + msg)
+        sys.exit(3)
     what = {"highlights": "best-moments edits (only the most gripping scenes)",
             "story": "full-story shorts (start to end)",
             "cliffhanger": "hook -> suspense -> cliffhanger clips"}[a.style]
@@ -1098,6 +1352,9 @@ def main():
                           a.gemini_model, a.max_span_min, a.style, auto)
     if not picks:
         sys.exit("Gemini returned no clips. Try again.")
+    if SAFE["on"]:
+        for p in picks:
+            strip_flagged(p, units)
     log("3/3 Scoring them harshly and keeping only the best...")
     bars = (8, 7) if a.style == "highlights" else (None,)
     plans = []
@@ -1119,22 +1376,24 @@ def main():
     elif len(plans) < n_clips:
         log(f"Only {len(plans)} usable clips (asked for {n_clips}).")
 
-    manifest = []
+    manifest, used_tracks = [], set()
     for n, plan in enumerate(plans, 1):
         out = out_dir / f"clip_{n:02d}_{slug(plan['title'])}.mp4"
         log(f"[{n}/{len(plans)}] {plan['title']} ({plan['duration']:.0f}s, score {plan['score']})")
-        render(src, plan, units, out, not a.landscape, a.music, a.music_volume,
+        track, credit = choose_music(plan, a, library, used_tracks)
+        render(src, plan, units, out, not a.landscape, track, a.music_volume,
                "fill" if a.crop else a.layout,
                not a.no_progress_bar)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
-                         "ending": plan["ending"],
+                         "ending": plan["ending"], "mood": plan["mood"],
+                         "music": Path(track).name if track else "", "music_credit": credit,
                          "duration": round(plan["duration"], 1)})
     (out_dir / "clips.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Done. {len(manifest)} clips in {out_dir}/")
     summary("### Clips made\n" + "\n".join(
-        f"- {m['title']} ({m['duration']:.0f}s)" for m in manifest))
+        f"- {m['title']} ({m['duration']:.0f}s, mood {m['mood']}, music: {m['music'] or 'none'})" for m in manifest))
     if a.upload:
         upload_all(out_dir, a.privacy, a.interval_hours, daily)
 
