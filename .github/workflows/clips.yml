@@ -62,10 +62,14 @@ on:
         description: "If your repo has no music for a clip's mood, look for free human-made music online (credit is added to the description)"
         type: boolean
         default: true
-      family_safe:
-        description: "Skip sexual, drug, gore, self-harm and hate content (videos mainly about it are not used at all)"
-        type: boolean
-        default: true
+      safety:
+        description: "standard = no sex, drugs, graphic gore, self-harm or hate (non-graphic violence and crime/dark story themes are allowed). strict = also no violence or strong profanity. off = no filter"
+        type: choice
+        options:
+          - strict
+          - standard
+          - "off"
+        default: standard
       music_url:
         description: "One-off music for this run only: Drive or direct link (optional)"
         default: ""
@@ -167,7 +171,7 @@ jobs:
           MVOL: ${{ inputs.music_volume }}
           USE_MUSIC: ${{ inputs.use_music }}
           FINDMUSIC: ${{ inputs.find_music }}
-          SAFEMODE: ${{ inputs.family_safe }}
+          SAFETY: ${{ inputs.safety }}
           SPAN: ${{ inputs.max_span_minutes }}
           STYLE: ${{ inputs.style }}
           MINS: ${{ inputs.min_seconds }}
@@ -191,7 +195,7 @@ jobs:
               if [ "$FINDMUSIC" = "true" ]; then args+=(--find-music); fi
             fi
           fi
-          if [ "$SAFEMODE" = "false" ]; then args+=(--no-safe); fi
+          args+=(--safety "$SAFETY")
           python clipper.py "${args[@]}"
 
       - name: Save clips
