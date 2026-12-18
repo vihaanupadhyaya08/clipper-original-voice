@@ -30,18 +30,20 @@ on:
         description: "Gemini model (falls back automatically if it is retired)"
         default: "gemini-3.5-flash"
       style:
-        description: "highlights = edit of only the best scenes. story = full story start to end. cliffhanger = hook + suspense"
+        description: "mix = a variety of formats from one video (highlights, full story, cliffhanger, single scene) with no repeated content. Or pick one format"
         type: choice
         options:
+          - mix
           - highlights
           - story
           - cliffhanger
-        default: highlights
+          - scene
+        default: mix
       min_seconds:
-        description: "Shortest clip in seconds (blank = 20 highlights, 30 cliffhanger, 60 story)"
+        description: "Shortest clip in seconds (blank = the best length for each format)"
         default: ""
       max_seconds:
-        description: "Longest clip in seconds (blank = 50 highlights, 75 cliffhanger, 120 story)"
+        description: "Longest clip in seconds (blank = the best length for each format)"
         default: ""
       layout:
         description: "square = 1:1 picture that follows the main characters. full = whole 16:9 frame on a blurred background. fill = crop the sides to fill the screen"
