@@ -35,6 +35,9 @@ UPLOAD_URL = ("https://www.googleapis.com/upload/youtube/v3/videos"
 
 # ------------------------------------------------------------------ safety + music settings
 SAFE = {"on": True, "level": "strict"}   # family-friendly filter: strict, standard or off
+AVOID = set()                     # sentence ids already used by other clips in a mixed run
+FORMATS = ["highlights", "story", "cliffhanger", "scene"]
+BOUNDS = {"highlights": (20, 50), "story": (60, 120), "cliffhanger": (30, 75), "scene": (20, 45)}
 MOODS = ["tense", "dark", "mysterious", "emotional", "sad", "epic", "inspiring", "funny", "upbeat", "calm"]
 MOOD_WORDS = {"tense": ["tense", "suspense", "thriller", "tension"], "dark": ["dark", "horror", "ominous"],
               "mysterious": ["mystery", "mysterious", "eerie"], "emotional": ["emotional", "emotion", "touching"],
@@ -67,7 +70,11 @@ def mood_rule():
     text = ("Choose one \"mood\" for the background music that fits the clip's scenes. It must be exactly one of: "
             + ", ".join(MOODS) + ".")
     rules = SAFETY_STANDARD if SAFE["level"] == "standard" else SAFETY_STRICT
-    return text + ("\n\n" + rules if SAFE["on"] else "")
+    text = text + ("\n\n" + rules if SAFE["on"] else "")
+    if AVOID:
+        text += ("\n\nSentences tagged [already used in another clip] belong to other clips of the same video. "
+                 "Prefer different sentences: at most about 20% of a clip may reuse them.")
+    return text
 
 
 def norm_mood(value):
@@ -230,7 +237,8 @@ def fmt_time(s):
 def transcript_text(units):
     return "\n".join(
         f"[{u['id']}] ({fmt_time(u['start'])}, {u['end'] - u['start']:.1f}s) "
-        + ("[sensitive line, never use]" if SAFE["on"] and u.get("flag") else u["text"]) for u in units)
+        + ("[sensitive line, never use]" if SAFE["on"] and u.get("flag") else u["text"])
+        + (" [already used in another clip]" if u["id"] in AVOID else "") for u in units)
 
 
 def parse_json(text):
@@ -438,7 +446,39 @@ TRANSCRIPT:
     return res if isinstance(res, list) else []
 
 
+def compose_scene(units, outline, n, lo, hi, model, auto=False):
+    """Pass 2 (scene style): one standout scene, cut tight."""
+    how_many = (f"UP TO {n} different clips. Make only as many as there are truly great scenes; never pad."
+                if auto else f"{n} candidate clips")
+    prompt = f"""You are the world's best short-form editor. Make {how_many} (YouTube Shorts) from a movie, series or video. Each clip is ONE standout SCENE: a continuous stretch of dialogue that works completely on its own and is gripping from the first line to the last.
+
+STORY OUTLINE (to find the best scenes):
+{outline}
+
+How to pick and cut a scene:
+- Choose scenes with a clear dramatic engine: a confrontation, a confession, a negotiation, a trap, a funny misunderstanding, an emotional breaking point, a surprise.
+- START at the moment the tension begins, on a short intriguing line (under 3-4 seconds). Skip greetings, walking in and small talk.
+- Let it build with quick back-and-forth and END right after the line or reaction that lands the punch. Do not trail off.
+- The ids must be consecutive, or nearly so (you may skip 1-2 dull sentences). Never jump to a different scene.
+- Length {lo}-{hi} seconds in total (add up the durations).
+- A stranger must understand the situation within 5 seconds from the words alone.
+- Use only ids from the transcript. Never invent ids. Different clips use different scenes.
+
+{mood_rule()}
+
+Return ONLY a JSON array:
+[{{"title": "curiosity-driven title under 70 characters, no spoilers", "hook_text": "3-6 word ALL CAPS on-screen teaser", "description": "one or two sentences that tease", "hashtags": ["..."], "mood": "tense", "ids": [88, 89, 90, 91, 92, 93, 94], "ending": "the line or reaction that lands the punch"}}]
+Write title, hook_text, description and ending in the language of the dialogue.
+
+TRANSCRIPT:
+{transcript_text(units)}"""
+    res = ask_gemini(prompt, model)
+    return res if isinstance(res, list) else []
+
+
 def compose_clips(units, outline, n, lo, hi, model, max_span_min=0, style="highlights", auto=False):
+    if style == "scene":
+        return compose_scene(units, outline, n, lo, hi, model, auto)
     if style == "highlights":
         return compose_highlights(units, outline, n, lo, hi, model, auto)
     if style == "story":
@@ -508,6 +548,15 @@ def review_clips(units, picks, model, style="highlights"):
         mid_key = "grip"
         keys = '"hook": 1-10, "grip": 1-10, "pace": 1-10, "sense": 1-10'
         w = (0.30, 0.35, 0.20, 0.15)
+    elif style == "scene":
+        judge = """- hook: does the very first line grab attention within 2 seconds? It must start where the tension begins, never with a greeting or lead-in. (10 = impossible to scroll past)
+- payoff: does the scene build and then LAND a clear punch, laugh, reveal or emotional peak right at the end, with nothing trailing after it? (10 = the last line is the best line)
+- pace: quick back-and-forth, nothing slow, no dead lines in the middle
+- sense: could a stranger understand the situation within 5 seconds from the words alone?"""
+        fix = "You may improve a clip ONLY by dropping sentences already in it: trim any lead-in at the start, dull lines in the middle, and anything after the punch. Keep the order; never add ids. You may also rewrite \"hook_text\" (3-6 word ALL CAPS teaser)."
+        mid_key = "payoff"
+        keys = '"hook": 1-10, "payoff": 1-10, "pace": 1-10, "sense": 1-10'
+        w = (0.30, 0.30, 0.20, 0.20)
     elif style == "story":
         judge = """- hook: does the very first line grab attention within 2 seconds? (10 = impossible to scroll past)
 - arc: is it a COMPLETE story? Clear beginning, rising conflict, a climax, and a real ending that resolves what was set up (10 = feels like a whole short film)
@@ -558,7 +607,7 @@ Return ONLY a JSON array with one item per clip:
                     p["ids"] = cold + sorted(i for i in new if i not in cold)
                     p["cold"] = cold
                 else:
-                    p["ids"] = new
+                    p["ids"] = sorted(new) if style == "scene" else new
             if str(r.get("hook_text") or "").strip():
                 p["hook_text"] = str(r["hook_text"]).strip()
             if SAFE["on"]:
@@ -620,7 +669,7 @@ def plan_clips(units, picks, n, lo, hi, duration, max_span_min=0, style="highlig
         if min_score is not None and p.get("score") is not None and float(p["score"]) < min_score:
             skip("score", title, f"score {p['score']} is below {min_score:g}")
             continue
-        low = {"story": 0.85, "highlights": 0.75}.get(style, 0.6)
+        low = {"story": 0.85, "highlights": 0.75, "scene": 0.75}.get(style, 0.6)
         if not (lo * low <= total <= hi * 1.2):
             skip("length", title, f"{total:.0f}s is outside {lo}-{hi}s")
             continue
@@ -1287,6 +1336,67 @@ def upload_all(out_dir, privacy, interval_hours, daily=None):
 
 
 # --------------------------------------------------------------------------- main
+def bounds(style, a):
+    lo, hi = BOUNDS.get(style, (30, 75))
+    return (a.min_sec if a.min_sec is not None else lo, a.max_sec if a.max_sec is not None else hi)
+
+
+def plan_one_style(style, units, outline, data, a, n_clips, auto):
+    """Compose, clean, review and select the clips of ONE format. Returns plans, or None if Gemini gave nothing."""
+    lo, hi = bounds(style, a)
+    n_ask = n_clips if auto else max(n_clips * 2, n_clips + 3)
+    picks = compose_clips(units, outline, n_ask, lo, hi, a.gemini_model, a.max_span_min, style, auto)
+    if not picks:
+        return None
+    if SAFE["on"]:
+        for p in picks:
+            strip_flagged(p, units)
+    if style == "scene":
+        for p in picks:
+            p["ids"] = sorted(set(valid_ids(p.get("ids"), units)))
+    bars = (8, 7) if style == "highlights" else (None,)
+    plans = []
+    for bar in bars:
+        if bar is not None:
+            for p in picks:
+                normalise_highlights(p, units, bar)
+            if bar < 8:
+                log(f"Not enough truly great moments, lowering the bar to intensity {bar}...")
+        picks = review_clips(units, picks, a.gemini_model, style)
+        plans = plan_clips(units, picks, n_clips, lo, hi, data["duration"], a.max_span_min, style,
+                           a.min_score if auto else None)
+        if plans:
+            break
+        if SKIPS and all(k == "unsafe" for k in SKIPS):
+            break
+    for pl in plans:
+        pl["format"] = style
+    return plans
+
+
+def plan_ids(plan):
+    return {i for r in plan["runs"] for i in r["ids"]}
+
+
+def merge_formats(by_format, limit, max_overlap=0.3):
+    """Interleave the formats (so posts alternate) and drop any clip that repeats too much of an earlier one."""
+    used, out = set(), []
+    rounds = max((len(v) for v in by_format.values()), default=0)
+    for r in range(rounds):
+        for f in FORMATS:
+            lst = by_format.get(f) or []
+            if r >= len(lst) or len(out) >= limit:
+                continue
+            ids = plan_ids(lst[r])
+            share = len(ids & used) / max(len(ids), 1)
+            if share > max_overlap:
+                log(f"Dropping '{lst[r]['title']}' ({f}): {share:.0%} of it repeats another clip")
+                continue
+            used |= ids
+            out.append(lst[r])
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1305,7 +1415,7 @@ def main():
                     help="falls back to other models automatically if this one is retired")
     ap.add_argument("--max-span-min", type=float, default=0,
                     help="only combine scenes that are within this many minutes of each other (0 = no limit)")
-    ap.add_argument("--style", default="highlights", choices=["highlights", "story", "cliffhanger"],
+    ap.add_argument("--style", default="mix", choices=["mix", "highlights", "story", "cliffhanger", "scene"],
                     help="highlights = edit of only the most gripping scenes; story = complete story "
                          "start to end; cliffhanger = hook + suspense, ends unresolved")
     ap.add_argument("--min-sec", type=int, default=None, help="default 60 (story), 20 (highlights), 30 (cliffhanger)")
@@ -1336,10 +1446,6 @@ def main():
     ap.add_argument("--post-time", default="18:00", help="HH:MM, local time of --tz")
     ap.add_argument("--tz", default="+05:30", help="time zone offset for --post-time, e.g. +05:30 or -08:00")
     a = ap.parse_args()
-    if a.min_sec is None:
-        a.min_sec = {"story": 60, "highlights": 20}.get(a.style, 30)
-    if a.max_sec is None:
-        a.max_sec = {"highlights": 50, "story": 120}.get(a.style, 75)
     auto = str(a.clips).strip().lower() in ("auto", "0", "")
     n_clips = a.max_clips if auto else int(a.clips)
     daily = (a.post_time, a.tz) if a.schedule_daily else None
@@ -1386,40 +1492,38 @@ def main():
         log(msg)
         summary("### Video skipped\n" + msg)
         sys.exit(3)
-    what = {"highlights": "best-moments edits (only the most gripping scenes)",
-            "story": "full-story shorts (start to end)",
-            "cliffhanger": "hook -> suspense -> cliffhanger clips"}[a.style]
-    log(f"2/3 Writing candidate {what}...")
-    n_ask = n_clips if auto else max(n_clips * 2, n_clips + 3)
-    picks = compose_clips(units, outline, n_ask, a.min_sec, a.max_sec,
-                          a.gemini_model, a.max_span_min, a.style, auto)
-    if not picks:
-        sys.exit("Gemini returned no clips. Try again.")
-    if SAFE["on"]:
-        for p in picks:
-            strip_flagged(p, units)
-    log("3/3 Scoring them harshly and keeping only the best...")
-    bars = (8, 7) if a.style == "highlights" else (None,)
-    plans = []
-    for bar in bars:
-        if bar is not None:
-            for p in picks:
-                normalise_highlights(p, units, bar)
-            if bar < 8:
-                log(f"Not enough truly great moments, lowering the bar to intensity {bar}...")
-        picks = review_clips(units, picks, a.gemini_model, a.style)
-        plans = plan_clips(units, picks, n_clips, a.min_sec, a.max_sec, data["duration"],
-                           a.max_span_min, a.style, a.min_score if auto else None)
-        if plans:
-            break
-        if SKIPS and all(k == "unsafe" for k in SKIPS):
-            break                                  # lowering the bar cannot fix this
+    AVOID.clear()
+    if a.style == "mix":
+        per = max(1, -(-n_clips // len(FORMATS)))          # each format makes a few; the best are kept
+        log(f"2/3 Mixed formats ({', '.join(FORMATS)}): up to {per} of each, no repeated content...")
+        by_format, skips = {}, []
+        for f in FORMATS:
+            log(f"--- {f} ---")
+            try:
+                got = plan_one_style(f, units, outline, data, a, per, auto)
+            except SystemExit as e:
+                log(f"  {f} skipped: {e}")
+                got = None
+            skips += SKIPS
+            by_format[f] = got or []
+            log(f"  {f}: {len(by_format[f])} clip(s)")
+            AVOID.update(i for pl in by_format[f] for i in plan_ids(pl))
+        plans = merge_formats(by_format, n_clips)
+        SKIPS[:] = skips
+    else:
+        what = {"highlights": "best-moments edits (only the most gripping scenes)",
+                "story": "full-story shorts (start to end)",
+                "cliffhanger": "hook -> suspense -> cliffhanger clips",
+                "scene": "single standout scenes"}[a.style]
+        log(f"2/3 Writing candidate {what}...")
+        plans = plan_one_style(a.style, units, outline, data, a, n_clips, auto)
+        if plans is None:
+            sys.exit("Gemini returned no clips. Try again.")
     if not plans:
         n_unsafe = SKIPS.count("unsafe")
         if SKIPS and n_unsafe == len(SKIPS):
             msg = (f"All {len(SKIPS)} candidate clips were rejected as not family-friendly (safety: {SAFE['level']}). "
-                   "This video's content is too mature for that setting. Try another video, or set safety to "
-                   "'standard' (allows non-graphic violence and crime themes) if that suits your channel.")
+                   "This video's content is too mature for that setting. Try another video or a lower safety level.")
         elif SKIPS:
             kinds = {k: SKIPS.count(k) for k in set(SKIPS)}
             msg = ("No usable clips. Rejected: " + ", ".join(f"{v} for {k}" for k, v in kinds.items())
@@ -1444,7 +1548,7 @@ def main():
                not a.no_progress_bar)
         manifest.append({"file": out.name, "title": plan["title"], "hook_text": plan["hook_text"],
                          "description": plan["description"], "hashtags": plan["hashtags"],
-                         "ending": plan["ending"], "mood": plan["mood"],
+                         "ending": plan["ending"], "mood": plan["mood"], "format": plan.get("format", a.style),
                          "music": Path(track).name if track else "", "music_credit": credit,
                          "check_before_posting": plan["warn"],
                          "duration": round(plan["duration"], 1)})
@@ -1452,7 +1556,7 @@ def main():
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Done. {len(manifest)} clips in {out_dir}/")
     summary("### Clips made\n" + "\n".join(
-        f"- {m['title']} ({m['duration']:.0f}s, mood {m['mood']}, music: {m['music'] or 'none'})"
+        f"- [{m['format']}] {m['title']} ({m['duration']:.0f}s, mood {m['mood']}, music: {m['music'] or 'none'})"
         + (f"  **CHECK BEFORE POSTING: {m['check_before_posting']}**" if m["check_before_posting"] else "")
         for m in manifest))
     if a.upload:
