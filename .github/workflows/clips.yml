@@ -12,8 +12,8 @@ on:
         description: "How many clips: auto = as many as there are good scenes, or a number like 3"
         default: "auto"
       max_clips:
-        description: "Most clips to make when clips is auto"
-        default: "8"
+        description: "Most clips to make when clips is auto (the default YouTube quota allows about 6 uploads a day)"
+        default: "6"
       min_score:
         description: "Auto mode: only keep clips the AI critic scores at least this (1-10)"
         default: "7"
@@ -90,16 +90,15 @@ on:
           - unlisted
           - public
         default: private
-      schedule_daily:
-        description: "Publish one short per day at post_time (the first at the next post_time)"
-        type: boolean
-        default: true
       post_time:
-        description: "Daily posting time, 24-hour HH:MM in your own time zone"
-        default: "18:00"
+        description: "Every clip is scheduled for this time, one per day (24-hour HH:MM in your own time zone). 15:00 = 3 pm"
+        default: "15:00"
       timezone:
         description: "Your time zone offset from UTC, e.g. +05:30 (India) or -05:00 (US East)"
         default: "+05:30"
+
+permissions:
+  contents: write
 
 jobs:
   clips:
@@ -213,7 +212,6 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           PRIVACY: ${{ inputs.privacy }}
-          DAILY: ${{ inputs.schedule_daily }}
           POSTTIME: ${{ inputs.post_time }}
           TZ_OFFSET: ${{ inputs.timezone }}
         run: |
@@ -223,6 +221,17 @@ jobs:
             echo "The secret YT_REFRESH_TOKEN is missing (also needs YT_CLIENT_ID and YT_CLIENT_SECRET). The clips are in the Artifacts below." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          args=(--upload-dir clips --privacy "$PRIVACY")
-          [ "$DAILY" = "true" ] && args+=(--schedule-daily --post-time "$POSTTIME" --tz "$TZ_OFFSET")
+          args=(--upload-dir clips --privacy "$PRIVACY" --schedule-daily --post-time "$POSTTIME" --tz "$TZ_OFFSET" --state-file schedule_state.json)
           python clipper.py "${args[@]}"
+
+      - name: Remember the last scheduled day
+        if: ${{ always() && inputs.upload }}
+        run: |
+          if [ -f schedule_state.json ]; then
+            git config user.name "github-actions"
+            git config user.email "actions@users.noreply.github.com"
+            git add schedule_state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Remember last scheduled day" && git push || echo "::warning::Could not save the schedule memory; the next run may reuse a day."
+            fi
+          fi
