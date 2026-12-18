@@ -29,6 +29,7 @@ FADE_OUT = 0.5                    # fade to black on the cliffhanger
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+YT_API = "https://www.googleapis.com/youtube/v3"
 UPLOAD_URL = ("https://www.googleapis.com/upload/youtube/v3/videos"
               "?uploadType=resumable&part=snippet,status")
 
@@ -1275,8 +1276,46 @@ def first_slot(post_time, tz_minutes, now=None):
     return slot
 
 
-def upload_all(out_dir, privacy, interval_hours, daily=None):
-    """daily = (post_time 'HH:MM', tz offset 'e.g. +05:30'): one clip per day at that time."""
+def parse_when(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def channel_last_video(token):
+    """Newest date among your channel's videos, published or scheduled (needs the youtube.readonly scope).
+    Returns (datetime or None, note)."""
+    hdr = {"Authorization": f"Bearer {token}"}
+    try:
+        ch = http_json(f"{YT_API}/channels?part=contentDetails&mine=true", headers=hdr)
+        uploads = ch["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        ids, page = [], None
+        for _ in range(2):                                   # the latest 100 videos are plenty
+            url = f"{YT_API}/playlistItems?part=contentDetails&maxResults=50&playlistId={uploads}"
+            r = http_json(url + (f"&pageToken={page}" if page else ""), headers=hdr)
+            ids += [i["contentDetails"]["videoId"] for i in r.get("items", [])]
+            page = r.get("nextPageToken")
+            if not page:
+                break
+        latest = None
+        for k in range(0, len(ids), 50):
+            r = http_json(f"{YT_API}/videos?part=status,snippet&id={','.join(ids[k:k + 50])}", headers=hdr)
+            for v in r.get("items", []):
+                for t in ((v.get("status") or {}).get("publishAt"), (v.get("snippet") or {}).get("publishedAt")):
+                    d = parse_when(t) if t else None
+                    if d and (latest is None or d > latest):
+                        latest = d
+        return latest, ("" if latest else "the channel has no videos yet")
+    except (KeyError, IndexError):
+        return None, "the channel's video list was not understood"
+    except Exception as e:
+        return None, str(e)[:160]
+
+
+def upload_all(out_dir, privacy, interval_hours, daily=None, state_file=None):
+    """daily = (post_time 'HH:MM', tz offset 'e.g. +05:30'): one clip per day at that time.
+    state_file remembers the last scheduled day, so the next run continues the following day."""
     mf = out_dir / "clips.json"
     if not mf.exists():
         summary("### YouTube upload\nNothing to upload: no clips were made.")
@@ -1294,6 +1333,33 @@ def upload_all(out_dir, privacy, interval_hours, daily=None):
         sys.exit(1)
     now = datetime.now(timezone.utc)
     slot0 = first_slot(daily[0], parse_tz(daily[1]), now) if daily else None
+    channel_note = ""
+    if slot0 is not None:                                  # continue after the channel's newest video
+        latest, why = channel_last_video(token)
+        if latest:
+            hh, mm = (int(x) for x in daily[0].split(":"))
+            nxt = (latest.astimezone(slot0.tzinfo) + timedelta(days=1)).replace(
+                hour=hh, minute=mm, second=0, microsecond=0)
+            log(f"Your channel's newest video is dated {latest.astimezone(slot0.tzinfo):%a %d %b %Y %H:%M}")
+            if nxt > slot0:
+                slot0 = nxt
+        elif why and "no videos" not in why:
+            channel_note = ("Could not read your channel's latest video date, so only the saved schedule memory was "
+                            "used (it does not know about videos you uploaded by hand). To fix it, make a new refresh "
+                            "token with BOTH scopes: https://www.googleapis.com/auth/youtube.upload "
+                            "https://www.googleapis.com/auth/youtube.readonly and update YT_REFRESH_TOKEN. "
+                            f"({why[:100]})")
+            log("  " + channel_note)
+    last_slot = None
+    if slot0 is not None and state_file and Path(state_file).exists():
+        try:
+            last_slot = datetime.fromisoformat(json.loads(Path(state_file).read_text())["last_slot"])
+            nxt = (last_slot + timedelta(days=1)).astimezone(slot0.tzinfo)
+            if nxt > slot0:                       # days after the last one already scheduled
+                slot0 = nxt
+                log(f"Continuing the schedule after {last_slot.astimezone(slot0.tzinfo):%a %d %b %H:%M}")
+        except (ValueError, KeyError, OSError):
+            pass
     rows, failed, done = [], 0, 0
     for i, c in enumerate(manifest):
         if c.get("youtube_url"):
@@ -1315,6 +1381,9 @@ def upload_all(out_dir, privacy, interval_hours, daily=None):
                                privacy, when, token)
             c["youtube_url"] = f"https://youtu.be/{vid}"
             done += 1
+            if slot0 is not None:
+                booked = slot.astimezone(timezone.utc)
+                last_slot = booked if last_slot is None or booked > last_slot else last_slot
             log("  ->", c["youtube_url"])
             rows.append(f"- OK {c['title']}: {c['youtube_url']} ({label})")
         except Exception as e:
@@ -1325,11 +1394,17 @@ def upload_all(out_dir, privacy, interval_hours, daily=None):
                 log("  " + hint)
             rows.append(f"- FAILED {c['title']}: {str(e)[:200]} {hint}")
         mf.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    if state_file and last_slot is not None and slot0 is not None:
+        try:
+            Path(state_file).write_text(json.dumps({"last_slot": last_slot.isoformat()}), encoding="utf-8")
+        except OSError:
+            pass
     log(f"Uploaded {done} of {len(manifest)} clips" + (f", {failed} failed" if failed else ""))
     note = ("Find them in YouTube Studio > Content. Uploads from a new Google API project can be kept "
             "private (and may not publish on schedule) until the project passes Google's audit: check "
             "that scheduled videos show a 'Scheduled' date in Studio.")
-    summary("### YouTube upload\n" + "\n".join(rows) + f"\n\n{note}")
+    summary("### YouTube upload\n" + "\n".join(rows) + f"\n\n{note}"
+            + (f"\n\n**Note:** {channel_note}" if channel_note else ""))
     log(note)
     if failed:
         sys.exit(1)
@@ -1443,7 +1518,9 @@ def main():
                     help="schedule uploads this many hours apart (0 = upload now)")
     ap.add_argument("--schedule-daily", action="store_true",
                     help="publish one clip per day at --post-time (first one at the next such time)")
-    ap.add_argument("--post-time", default="18:00", help="HH:MM, local time of --tz")
+    ap.add_argument("--post-time", default="15:00", help="HH:MM, local time of --tz (default 3 pm)")
+    ap.add_argument("--state-file", default="schedule_state.json",
+                    help="remembers the last scheduled day so the next run continues the following day")
     ap.add_argument("--tz", default="+05:30", help="time zone offset for --post-time, e.g. +05:30 or -08:00")
     a = ap.parse_args()
     auto = str(a.clips).strip().lower() in ("auto", "0", "")
@@ -1451,7 +1528,7 @@ def main():
     daily = (a.post_time, a.tz) if a.schedule_daily else None
 
     if a.upload_dir:
-        return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours, daily)
+        return upload_all(Path(a.upload_dir), a.privacy, a.interval_hours, daily, a.state_file)
     if not a.video:
         ap.error("give a video file (or use --upload-dir)")
     src = Path(a.video).resolve()
@@ -1560,7 +1637,7 @@ def main():
         + (f"  **CHECK BEFORE POSTING: {m['check_before_posting']}**" if m["check_before_posting"] else "")
         for m in manifest))
     if a.upload:
-        upload_all(out_dir, a.privacy, a.interval_hours, daily)
+        upload_all(out_dir, a.privacy, a.interval_hours, daily, a.state_file)
 
 
 if __name__ == "__main__":
