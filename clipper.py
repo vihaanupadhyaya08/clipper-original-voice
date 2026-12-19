@@ -25,7 +25,8 @@ from pathlib import Path
 START_PAD, END_PAD = 0.08, 0.20   # seconds of breathing room around speech
 MAX_GAP = 1.2                     # pauses longer than this are cut out (no dead air)
 HOOK_SECONDS = 3.5                # how long the on-screen hook text stays
-FADE_OUT = 0.5                    # fade to black on the cliffhanger
+FINAL_PAD = 0.15                  # tail kept after the very last word (a tight, hard cut)
+FADE_OUT = 0.12                   # tiny audio-only fade so the cut does not click (no fade to black)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -70,6 +71,9 @@ UNSAFE_CLIP = {"strict": "sexual content or innuendo, nudity, drug use or promot
 def mood_rule():
     text = ("Choose one \"mood\" for the background music that fits the clip's scenes. It must be exactly one of: "
             + ", ".join(MOODS) + ".")
+    text += ("\n\nTHE ENDING MUST BE TIGHT: the LAST sentence of every clip must be short (under 4 seconds) and the "
+             "strongest or most intriguing line of the clip, and NOTHING may follow it: no reaction filler, no trailing "
+             "explanation, no 'okay' or 'so'. The clip stops the instant that line lands.")
     rules = SAFETY_STANDARD if SAFE["level"] == "standard" else SAFETY_STRICT
     text = text + ("\n\n" + rules if SAFE["on"] else "")
     if AVOID:
@@ -563,7 +567,7 @@ def review_clips(units, picks, model, style="highlights"):
 - arc: is it a COMPLETE story? Clear beginning, rising conflict, a climax, and a real ending that resolves what was set up (10 = feels like a whole short film)
 - pace: does something new happen every 5-8 seconds, with no slow or filler lines?
 - sense: could a stranger who has not seen the film follow who is involved and what is at stake?"""
-        fix = "You may improve a clip ONLY by dropping sentences already in it (slow, confusing, repeated or weak lines). Keep the order; never add ids. You may also rewrite \"hook_text\" (3-7 word ALL CAPS teaser)."
+        fix = "You may improve a clip ONLY by dropping sentences already in it (slow, confusing, repeated or weak lines), including any sentences that come after the strongest closing line. Keep the order; never add ids. You may also rewrite \"hook_text\" (3-7 word ALL CAPS teaser)."
         mid_key = "arc"
         keys = '"hook": 1-10, "arc": 1-10, "pace": 1-10, "sense": 1-10'
         w = (0.25, 0.30, 0.20, 0.25)
@@ -643,6 +647,8 @@ def make_runs(ids, units, duration):
     for r in runs:
         r["start"] = max(0.0, units[r["ids"][0]]["start"] - START_PAD)
         r["end"] = min(duration, units[r["ids"][-1]]["end"] + END_PAD)
+    if runs:                                   # the clip ends right after its last word
+        runs[-1]["end"] = min(runs[-1]["end"], units[runs[-1]["ids"][-1]]["end"] + FINAL_PAD)
     return runs
 
 
@@ -1000,7 +1006,7 @@ def render(src, plan, units, out_path, vertical, music=None, music_vol=0.4, layo
                  for k in range(len(runs))]
         cat = ("".join(f"[v{k}][a{k}]" for k in range(len(runs)))
                + f"concat=n={len(runs)}:v=1:a=1[cv][ca]")
-        video = f"[cv]{fit},ass=subs.ass,fade=t=out:st={fade_at:.2f}:d={FADE_OUT}[v]"
+        video = f"[cv]{fit},ass=subs.ass[v]"
         if music:
             audio = music_filters(len(runs), total, music_vol, fade_at)
         else:
